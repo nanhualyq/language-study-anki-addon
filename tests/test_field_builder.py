@@ -2,6 +2,7 @@ import re
 import unittest
 
 from language_study_anki.field_builder import (
+    build_back_marked,
     build_front,
     format_back,
     resolve_back,
@@ -147,28 +148,100 @@ class ContextSourceTests(unittest.TestCase):
         self.assertIn("line 4<br>line 5<br>line 6<br>", default)
 
 
+class DualFormTests(unittest.TestCase):
+    """Dual-form fields (spec: practice-extract → Prefilled note content →
+    Dual form / Dual form wraps the answer line in literal parentheses)."""
+
+    def test_counterpart_masks_span_in_literal_parentheses(self):
+        front = build_front(
+            ["abc def"], 1, 0, 3, timestamp_ms=1, counterpart=("x y z", 2, 3)
+        )
+        self.assertIn(
+            "<mark>abc</mark> def<br>(x <mark>???</mark> z)", front
+        )
+        self.assertTrue(front.endswith('<span style="display:none">1</span>'))
+
+    def test_counterpart_span_at_line_start_and_end(self):
+        front = build_front(
+            ["abc"], 1, 0, 3, timestamp_ms=1, counterpart=("xyz", 0, 3)
+        )
+        self.assertIn("<mark>abc</mark><br>(<mark>???</mark>)", front)
+
+    def test_counterpart_line_escaped(self):
+        front = build_front(
+            ["a < b"], 1, 0, 1, timestamp_ms=1, counterpart=("c > d", 0, 1)
+        )
+        self.assertIn("<mark>a</mark> &lt; b<br>", front)
+        self.assertIn("(<mark>???</mark> &gt; d)", front)
+
+    def test_first_line_dual_front_has_no_context(self):
+        front = build_front(
+            ["prompt"], 1, 0, 3, timestamp_ms=9, counterpart=("answer", 0, 2)
+        )
+        self.assertTrue(front.startswith("<mark>pro</mark>mpt<br>("))
+        self.assertNotIn("prompt<br>prompt", front)
+
+    def test_near_top_context_clamps_with_counterpart(self):
+        front = build_front(
+            ["l1", "l2", "l3"], 2, 0, 2, timestamp_ms=1,
+            counterpart=("t2", 0, 1),
+        )
+        self.assertIn("l1<br><mark>l2</mark>", front)
+        self.assertIn("<br>(<mark>???</mark>2)", front)
+
+    def test_counterpart_none_is_byte_identical(self):
+        texts = lines(10)
+        plain = build_front(texts, 7, 0, 4, timestamp_ms=5)
+        explicit = build_front(texts, 7, 0, 4, timestamp_ms=5, counterpart=None)
+        self.assertEqual(plain, explicit)
+
+    def test_counterpart_out_of_bounds_raises(self):
+        with self.assertRaises(IndexError):
+            build_front(
+                ["abc"], 1, 0, 1, timestamp_ms=1, counterpart=("xy", 1, 99)
+            )
+        with self.assertRaises(IndexError):
+            build_front(
+                ["abc"], 1, 0, 1, timestamp_ms=1, counterpart=("xy", 2, 1)
+            )
+
+    def test_back_marked_wraps_the_span(self):
+        self.assertEqual(
+            build_back_marked("I love you", 2, 6),
+            "I <mark>love</mark> you",
+        )
+
+    def test_back_marked_escapes_the_line(self):
+        self.assertEqual(
+            build_back_marked("a < b", 0, 1), "<mark>a</mark> &lt; b"
+        )
+
+    def test_back_marked_out_of_bounds_raises(self):
+        with self.assertRaises(IndexError):
+            build_back_marked("abc", 1, 99)
+        with self.assertRaises(IndexError):
+            build_back_marked("", 0, 1)
+
+
 class BackResolutionTests(unittest.TestCase):
-    def test_dictionary_entries_win(self):
-        entries = [DictEntry(pos="adj.", tran="短暂的")]
-        back = resolve_back(entries, ["翻译行"], 1)
-        self.assertEqual(back, "adj. 短暂的")
+    def test_returns_same_index_translation_line(self):
+        # Reading's dictionary `Back` is gone: the translation line IS the
+        # answer (spec: practice-extract → Prefilled note content).
+        back = resolve_back(["第一行翻译", "第二行翻译"], 2)
+        self.assertEqual(back, "第二行翻译")
 
     def test_multiple_entries_joined_by_br(self):
         entries = [DictEntry(pos="adj.", tran="短暂的"), DictEntry(pos="n.", tran="片刻")]
         self.assertEqual(format_back(entries), "adj. 短暂的<br>n. 片刻")
 
-    def test_no_entries_falls_back_to_translation_line(self):
-        back = resolve_back([], ["第一行翻译", "第二行翻译"], 2)
-        self.assertEqual(back, "第二行翻译")
+    def test_missing_line_is_empty(self):
+        self.assertEqual(resolve_back(["only one line"], 5), "")
 
-    def test_no_entries_and_no_matching_line_is_empty(self):
-        self.assertEqual(resolve_back([], ["only one line"], 5), "")
-
-    def test_empty_translation_line_yields_empty_string(self):
-        self.assertEqual(resolve_back([], [], 1), "")
+    def test_empty_translation_list_yields_empty_string(self):
+        self.assertEqual(resolve_back([], 1), "")
 
     def test_translation_line_escaped(self):
-        back = resolve_back([], ["a < b"], 1)
+        back = resolve_back(["a < b"], 1)
         self.assertEqual(back, "a &lt; b")
 
 

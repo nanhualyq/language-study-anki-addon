@@ -24,9 +24,14 @@ CONTRACT with web/list.html and web/practice.html (keep both ends in sync):
     lsa:del:<note_id>          list page -> delete that article (confirm first)
     lsa:back                   practice page -> return to the list
     lsa:sel:<json|null>        practice: live text-selection update
-    lsa:extract                practice: run extraction on the selection
+                               (payload carries area: prompt|counterpart)
+    lsa:extract                practice: commit extraction DIRECTLY (a)
+    lsa:extract:dialog         practice: commit extraction via the Add
+                               dialog (Shift+A)
     lsa:play:<n>               practice: TTS-play line n (1-based)
-  Callback (Python -> JS): window.markLearnedUpTo(n) (practice page)
+  Callbacks (Python -> JS): window.markLearnedUpTo(n),
+    window.lsaStageStart(line) / window.lsaStageEnd() (staged extract),
+    window.lsaFlash(msg, ms, kind) (in-page feedback) — practice page
 """
 
 from __future__ import annotations
@@ -161,6 +166,10 @@ class PracticePage:
         self.note = note
         self.mode = mode
         self.selection: dict | None = None
+        # Staged first selection of a two-stage extract (spec:
+        # practice-extract → Two-stage counterpart selection); None when
+        # not staged. Lives beside selection so page swaps clear both.
+        self.stage: dict | None = None
         self.lines = field_to_lines(note["Content"])
         self.translations = field_to_lines(note["Translation"])
 
@@ -252,9 +261,12 @@ class HubWindow(QMainWindow):
         if self._practice is not None:
             # Selection is practice-page state; clear it on return. The
             # PracticePage itself is kept only so an extract still finishing
-            # its dictionary lookup can complete after the user navigated
+            # its phonetics lookup can complete after the user navigated
             # back (it reads the note/lines off this object).
             self._practice.selection = None
+            # A staged first selection must never outlive its page (design
+            # D10): stash and page-side stage visuals are cleared together.
+            self._practice.stage = None
         self.setWindowTitle(LIST_TITLE)
         self._set_html(list_html(list_payload(self.mw.col)))
 
@@ -297,6 +309,15 @@ class HubWindow(QMainWindow):
     def selection(self, value: dict | None) -> None:
         if self._practice is not None:
             self._practice.selection = value
+
+    @property
+    def stage(self) -> dict | None:
+        return self._practice.stage if self._practice else None
+
+    @stage.setter
+    def stage(self, value: dict | None) -> None:
+        if self._practice is not None:
+            self._practice.stage = value
 
     @property
     def _article(self):
@@ -384,6 +405,10 @@ class HubWindow(QMainWindow):
                 from . import extract
 
                 extract.run_extract(self)
+            elif cmd == "lsa:extract:dialog":
+                from . import extract
+
+                extract.run_extract(self, via_dialog=True)
             elif cmd.startswith("lsa:play:"):
                 idx = int(cmd.split(":", 2)[2])
                 self._practice.play_line(idx)

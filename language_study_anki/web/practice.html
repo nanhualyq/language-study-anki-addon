@@ -10,8 +10,10 @@
       MODE        one of reading | speaking | listening | writing
       LSA_DATA    JSON payload {mode,title,lines,translations,progress,progressField}
     Bridge commands (JS -> Python via pycmd):
-      lsa:sel:<json|null>   live text-selection update
-      lsa:extract          run extraction on the current selection
+      lsa:sel:<json|null>   live text-selection update (payload carries
+                            area: prompt | counterpart)
+      lsa:extract          commit the extraction DIRECTLY (silent add)
+      lsa:extract:dialog   commit the extraction via the Add dialog (`A`)
       lsa:play:<n>         TTS-play line n (1-based)
       lsa:back             return to the Hub's article list page
     Callback (Python -> JS):
@@ -29,8 +31,9 @@
     -> onEsc handler that closes the Hub window and cannot be blocked
     from page script; see design D11), q back, ? keymap overlay,
     PageUp/PageDown one screen with the line cursor following (vim
-    Ctrl-F/Ctrl-B parity). Adds no bridge commands; the bare `a`
-    extract shortcut is unchanged.
+    Ctrl-F/Ctrl-B parity). Adds no bridge commands beyond the extract
+    commit variants above; the extract shortcuts are `a` (direct add) and
+    Shift+`A` (Add dialog), with identical staging/cancel handling.
 -->
 <!DOCTYPE html>
 <html><head><meta charset="utf-8"><style>
@@ -99,6 +102,12 @@ body.mode-writing .line.open .secondary.source { display: block; }
 #toolbar kbd { display: inline-block; padding: 1px 5px; border: 1px solid #ccc;
   border-bottom-width: 2px; border-radius: 3px; background: #f7f7f7;
   font-family: inherit; font-size: 10px; color: #555; }
+/* Transient in-page feedback (spec: practice-extract → Extraction commit
+   handoff / Empty-answer refusal): success is green, refusal is red; the
+   element sits before the hint so the hint keeps the toolbar's right end. */
+#flash { font-weight: bold; }
+#flash.ok { color: #2f7d32; }
+#flash.warn { color: #c62828; }
 /* Vim keyboard layer (change: add-vim-keyboard-navigation). Purely
    additive: no existing element is restructured, so the self-test's DOM
    probes keep matching. The cursor is signaled by the accent bar (an
@@ -135,7 +144,8 @@ body.mode-writing .line.open .secondary.source { display: block; }
   <strong id="mode-name">__MODE__</strong>
   <span class="field" id="pf"></span>
   <span id="cnt" class="field" hidden></span>
-  <span class="hint">select &amp; press <kbd>a</kbd> · <kbd>V</kbd> then <kbd>a</kbd> whole line · <kbd>?</kbd> keys</span>
+  <span id="flash" class="field" hidden></span>
+  <span class="hint">select &amp; press <kbd>a</kbd> · <kbd>A</kbd> dialog · <kbd>V</kbd> whole line · <kbd>?</kbd> keys</span>
 </div>
 <div id="app"></div>
 <div id="keys" hidden>
@@ -146,7 +156,8 @@ body.mode-writing .line.open .secondary.source { display: block; }
     <kbd>h</kbd>/<kbd>l</kbd> char · <kbd>w</kbd>/<kbd>b</kbd>/<kbd>e</kbd> word<br>
     <kbd>3</kbd><kbd>w</kbd> count · <kbd>0</kbd>/<kbd>$</kbd> line start/end<br>
     <kbd>v</kbd> select from cursor · <kbd>V</kbd> whole line<br>
-    <kbd>v</kbd> again cancels · <kbd>a</kbd> extracts &amp; clears
+    <kbd>v</kbd> again cancels · <kbd>a</kbd> adds · <kbd>A</kbd> dialog<br>
+    partial <kbd>a</kbd> stages · <kbd>a</kbd> again cancels
   </div><div>
     <kbd>Space</kbd> show/hide · <kbd>r</kbd> replay audio<br>
     <kbd>q</kbd> back to list · <kbd>?</kbd> close this help
@@ -243,6 +254,59 @@ function setOpen(row, on){
   }
 }
 
+/* ---- staged extract + in-page feedback (spec: practice-extract →
+   Two-stage counterpart selection / Empty-answer refusal / Extraction
+   commit handoff). Python drives the stage: lsaStageStart(line) records
+   the stage line, auto-reveals the counterpart row (remembering whether
+   the stage opened it, so lsaStageEnd can roll the reveal back to its
+   pre-stage visibility) and swaps the toolbar hint for the
+   counterpart-span hint; lsaStageEnd restores both. Both are idempotent,
+   so page-side cancels (line movement) and Python-side cancels
+   (commit/cancel) may each call them safely. lsaFlash renders the
+   transient confirmation / refusal message. */
+let stageLine = 0;
+let stageOpenedRow = false;
+let stageHintHTML = null;
+window.lsaStage = 0;
+window.lsaStageStart = function(line){
+  window.lsaStageEnd();          /* never stage twice (line switch) */
+  window.lsaStage = 1;
+  stageLine = line;
+  const row = app.querySelector('[data-line="' + line + '"]');
+  stageOpenedRow = !!(row && !row.classList.contains('open'));
+  if (row && stageOpenedRow) setOpen(row, true);
+  const hint = document.querySelector('#toolbar .hint');
+  if (hint && stageHintHTML === null) {
+    stageHintHTML = hint.innerHTML;
+    hint.innerHTML = 'pick the counterpart span · <kbd>a</kbd> adds · <kbd>A</kbd> dialog';
+  }
+};
+window.lsaStageEnd = function(){
+  window.lsaStage = 0;
+  if (stageLine) {
+    const row = app.querySelector('[data-line="' + stageLine + '"]');
+    if (row && stageOpenedRow) setOpen(row, false);
+  }
+  stageLine = 0;
+  stageOpenedRow = false;
+  const hint = document.querySelector('#toolbar .hint');
+  if (hint && stageHintHTML !== null) {
+    hint.innerHTML = stageHintHTML;
+    stageHintHTML = null;
+  }
+};
+let flashTimer = 0;
+window.lsaFlash = function(msg, ms, kind){
+  const el = document.getElementById('flash');
+  if (!el) return;
+  el.textContent = msg;
+  el.className = 'field ' + (kind === 'warn' ? 'warn' : 'ok');
+  el.hidden = false;
+  if (flashTimer) clearTimeout(flashTimer);
+  flashTimer = setTimeout(function(){ el.hidden = true; flashTimer = 0; },
+                          ms || 2200);
+};
+
 app.addEventListener('click', function(e){
   const t = e.target.closest('[data-twisty]');
   if (t) {
@@ -257,9 +321,34 @@ app.addEventListener('click', function(e){
      twisty button's job alone. */
 });
 
-/* ---- selection capture (single-line, within a .sel-area) ---- */
+/* ---- selection capture (single-line, area-aware) ----
+   Two capture areas per row (spec: practice-dialog → Selection capture):
+   the PROMPT area (`.sel-area` — the line's primary text) and the
+   COUNTERPART area (`.secondary` — the revealed secondary text). The
+   payload carries `area: 'prompt' | 'counterpart'` so the extract command
+   can pair a staged prompt selection with its counterpart. A range that
+   touches neither area captures nothing — this replaces the old silent
+   whole-line misread of counterpart-area selections. */
 function sendSel(obj){
   pycmd('lsa:sel:' + (obj ? JSON.stringify(obj) : 'null'));
+}
+function pickArea(row, r){
+  const areas = [
+    {el: row.querySelector('.sel-area'), name: 'prompt'},
+    {el: row.querySelector('.secondary'), name: 'counterpart'},
+  ];
+  /* Endpoints first: a range wholly inside one area is unambiguous. */
+  for (const a of areas) {
+    if (a.el && (a.el.contains(r.startContainer) || a.el.contains(r.endContainer)))
+      return a;
+  }
+  /* Endpoints outside both areas (a whole-line drag whose ends landed on
+     the row chrome): the area the range spans wins, prompt first — the
+     original whole-line capture behavior. */
+  for (const a of areas) {
+    if (a.el && r.intersectsNode && r.intersectsNode(a.el)) return a;
+  }
+  return null;
 }
 function computeSel(){
   const s = window.getSelection();
@@ -272,8 +361,9 @@ function computeSel(){
      fail and whole-line extraction impossible. */
   const row = el.closest ? el.closest('.line') : null;
   if (!row) return null;
-  const area = row.querySelector('.sel-area');
-  if (!area) return null;
+  const picked = pickArea(row, r);
+  if (!picked) return null;
+  const area = picked.el;
   const full = document.createRange();
   full.selectNodeContents(area);
   const areaLen = area.textContent.length;
@@ -303,7 +393,8 @@ function computeSel(){
   start += i;
   end = start + (j - i);
   text = text.substring(i, j);
-  return {line: +row.dataset.line, start: start, end: end, text: text};
+  return {line: +row.dataset.line, start: start, end: end, text: text,
+          area: picked.name};
 }
 document.addEventListener('selectionchange', function(){
   sendSel(computeSel());
@@ -314,8 +405,9 @@ document.addEventListener('selectionchange', function(){
    action reuses an existing bridge command, and a visual selection is
    realized as a DOM selection so the lsa:sel -> lsa:extract pipeline
    serves keyboard and mouse selections alike (design D2). Only plain keys
-   are bound — AnkiWebView may intercept modifier combinations (D3).
-   The bare `a` extract shortcut is preserved exactly. */
+   are bound — AnkiWebView may intercept modifier combinations (D3) — with
+   one deliberate exception: Shift+`A`, the Add-dialog extract commit; the
+   existing `V` (Shift+v) binding proves shift letters reach this handler. */
 const keysEl = document.getElementById('keys');
 function keysToggle(show){
   keysEl.hidden = show === undefined ? !keysEl.hidden : !show;
@@ -373,11 +465,24 @@ if (D.lines.length > 0) {
   function curRow(){ return rowEl(cur); }
   function curArea(){
     const r = curRow();
-    return r ? r.querySelector('.sel-area') : null;
+    if (!r) return null;
+    /* Staged on this line: the cursor, caret, and visual selection live in
+       the counterpart text (spec: practice-dialog → Staged keyboard
+       selection targets the counterpart). Staged on ANOTHER line (the
+       cursor followed a mouse selection elsewhere) keeps the prompt area —
+       the next `a` drops the old stage and restages from there. */
+    if (window.lsaStage && stageLine === +r.dataset.line)
+      return r.querySelector('.secondary');
+    return r.querySelector('.sel-area');
   }
   /* The text the char cursor and selection operate on: the .sel-area
-     content — the TRANSLATION in Writing mode, the source elsewhere. */
+     content — the TRANSLATION in Writing mode, the source elsewhere —
+     except while staged on this line, where it is the counterpart text
+     (source in Writing, translation in Reading). */
   function selText(n){
+    if (window.lsaStage && stageLine === n)
+      return D.mode === 'writing' ? (D.lines[n - 1] || '')
+                                  : (D.translations[n - 1] || '');
     if (D.mode === 'writing' && hasTrans) return D.translations[n - 1] || '';
     return D.lines[n - 1] || '';
   }
@@ -542,18 +647,31 @@ if (D.lines.length > 0) {
     if (s) s.removeAllRanges();   /* selectionchange -> lsa:sel: null */
     render();
   }
-  /* Listening hides the primary text until the row opens (design D8). */
+  /* Listening hides the primary text until the row opens (design D8).
+     While staged, `v`/`V` first reveal the STAGE line's counterpart if it
+     is hidden (spec: practice-dialog → Staged keyboard selection targets
+     the counterpart) — it may have been re-hidden with Space/twisty after
+     the stage revealed it. */
   function revealForSelect(){
-    if (D.mode !== 'listening') return;
-    const r = curRow();
-    if (r && !r.classList.contains('open')) setOpen(r, true);
+    if (D.mode === 'listening') {
+      const r = curRow();
+      if (r && !r.classList.contains('open')) setOpen(r, true);
+    }
+    if (window.lsaStage) {
+      const r = app.querySelector('[data-line="' + stageLine + '"]');
+      if (r && !r.classList.contains('open')) setOpen(r, true);
+    }
   }
   function goto(n){
     /* Line movement DROPS an active visual selection (user behavior:
        the extract contract is single-line, so re-selecting the new line
        wholesale was surprising — moving away just cancels). The caret
-       stays at its character position (vim preserves the column). */
+       stays at its character position (vim preserves the column).
+       Line movement ALSO cancels a stage (spec: practice-dialog → Line
+       movement cancels a stage): the page-side stage ends here; Python's
+       stash self-heals through its same-line checks on the next `a`. */
     if (visual) cancelSelection();
+    if (window.lsaStage) window.lsaStageEnd();
     cur = Math.max(1, Math.min(D.lines.length, n));
     render();
     scrollToCur();
@@ -600,7 +718,11 @@ if (D.lines.length > 0) {
     if (el.nodeType === 3) el = el.parentElement;
     const row = el && el.closest ? el.closest('.line') : null;
     if (!row || !row.dataset.line) return;
-    const area = row.querySelector('.sel-area');
+    /* Area-aware column sync: while staged on this line the motions live
+       in the counterpart text, so the column syncs against it. */
+    const area = (window.lsaStage && +row.dataset.line === stageLine)
+        ? row.querySelector('.secondary')
+        : row.querySelector('.sel-area');
     if (!area) return;
     const full = document.createRange();
     full.selectNodeContents(area);
@@ -631,14 +753,22 @@ document.addEventListener('keydown', function(e){
     clearCount();
   }
   if (e.ctrlKey || e.metaKey || e.altKey) return;
-  /* bare `a` extract shortcut (no modifiers) — unchanged */
-  if ((k === 'a' || k === 'A') && !e.shiftKey) {
+  /* extract shortcuts: `a` commits directly, Shift+`A` commits through
+     Anki's Add dialog — identical key handling, different commit path
+     (spec: practice-extract → Keyboard shortcut triggers extraction). The
+     variant follows e.shiftKey, NOT the key's case: Caps Lock reports `A`
+     without Shift (must add directly) and Caps Lock+Shift reports `a`
+     with Shift (must open the dialog). Ctrl/Meta/Alt combos returned
+     above. */
+  if (k === 'a' || k === 'A') {
     e.preventDefault();
-    pycmd('lsa:extract');
-    /* `a` CONSUMES the selection: the extract command is sent first
+    pycmd(e.shiftKey ? 'lsa:extract:dialog' : 'lsa:extract');
+    /* `a`/`A` CONSUME the selection: the extract command is sent first
        (Python captures the selection synchronously in run_extract),
-       then the highlight is dropped — a stray second `a` cannot
-       double-extract, and the post-extract state is predictable. */
+       then the highlight is dropped — a stray second press cannot
+       double-extract, and the post-extract state is predictable. While
+       staged, Python holds the staged prompt selection in its own state,
+       so dropping the DOM selection here stays safe. */
     if (D.lines.length > 0) cancelSelection();
     return;
   }

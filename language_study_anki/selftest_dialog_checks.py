@@ -81,15 +81,30 @@ def _ensure_long_article(col) -> int:
 
 
 def _ensure_nocover_article(col) -> int:
-    """An article carrying an empty Cover (empty-fallback extract scenario)."""
+    """An article carrying an empty Cover (empty-fallback extract scenario).
+
+    Carries translations too: with the dictionary `Back` gone, Reading
+    extraction refuses an article whose lines have no translation (spec:
+    Empty-answer refusal), so the fixture must be extractable.
+    """
     model = provisioning.ensure_article_notetype(col)
     _ensure_article_cover_field(col)
     found = col.find_notes('Title:"LSA nocover article"')
     if found:
-        return next(iter(found))
+        nid = next(iter(found))
+        note = col.get_note(nid)
+        try:
+            if not note["Translation"].strip():
+                note["Translation"] = lines_to_field(TRANS12)
+                note.flush()
+            return nid
+        except (KeyError, IndexError):
+            # Stale note predating the Translation field — recreate below.
+            col.remove_notes([nid])
     note = col.new_note(model)
     note["Title"] = "LSA nocover article"
     note["Content"] = lines_to_field(LINES12)
+    note["Translation"] = lines_to_field(TRANS12)
     note["Url"] = "https://example.com/nocover"
     note["Cover"] = ""
     col.add_note(note, provisioning.ensure_deck(col, provisioning.EXTRACT_DECK))
@@ -105,6 +120,44 @@ def _ensure_empty_article(col) -> int:
     note = col.new_note(model)
     note["Title"] = "LSA empty article"
     note["Content"] = ""
+    col.add_note(note, provisioning.ensure_deck(col, provisioning.EXTRACT_DECK))
+    ensure_note_suspended(note)
+    return note.id
+
+
+def _ensure_notrans_article(col) -> int:
+    """Article for the empty-answer refusal rounds (spec: practice-extract →
+    Empty-answer refusal): translation line 5 is blank (Reading line 5
+    refuses — its answer would be empty) and source line 10 is blank
+    (Writing line 10 refuses — its answer is that source line). Rows are
+    driven by the source lines, so a Writing refusal needs a BLANK source
+    line at a rendered row, not one missing past the row count."""
+    model = provisioning.ensure_article_notetype(col)
+    _ensure_article_cover_field(col)
+    src = list(LINES12[:30])
+    src[9] = ""  # line 10: blank source → Writing answer empty
+    trans = list(TRANS12)
+    trans[4] = ""  # line 5: blank translation → Reading answer empty
+    content = lines_to_field(src)
+    translation = lines_to_field(trans)
+    found = col.find_notes('Title:"LSA notrans article"')
+    if found:
+        nid = next(iter(found))
+        note = col.get_note(nid)
+        try:
+            if note["Content"] != content or note["Translation"] != translation:
+                note["Content"] = content
+                note["Translation"] = translation
+                note.flush()
+            return nid
+        except (KeyError, IndexError):
+            col.remove_notes([nid])
+    note = col.new_note(model)
+    note["Title"] = "LSA notrans article"
+    note["Content"] = content
+    note["Translation"] = translation
+    note["Url"] = "https://example.com/notrans"
+    note["Cover"] = COVER_VALUE
     col.add_note(note, provisioning.ensure_deck(col, provisioning.EXTRACT_DECK))
     ensure_note_suspended(note)
     return note.id
@@ -741,22 +794,81 @@ def check_tts(mw, report, done) -> None:
 
 
 EXTRACT_ROUNDS = [
-    # (mode, line, note type, required tokens, article key, expected Cover)
+    # (mode, line, note type, required tokens, article key, expected Cover,
+    #  kind)
+    # kind:
+    #   direct   — `a` creates the note, NO Add dialog
+    #   dialog   — Shift+`A` opens the prefilled Add dialog (closed,
+    #              unconfirmed → no note)
+    #   staged   — prompt select → `a` (stage) → counterpart select → `a`
+    #              (dual-form note, direct add)
+    #   refuse-a — `a` on an empty answer: refused, nothing written
+    #   refuse-A — `A` on an empty answer: refused, nothing written
     ("reading", 8, "LSA-ReadWrite",
-     ["front:source", "highlight:mark", "back:"], "main", COVER_VALUE),
+     ["front:source", "highlight:mark", "back:translation-line",
+      "lookup:skipped", "add:direct"], "main", COVER_VALUE, "direct"),
     ("listening", 10, "LSA-Listen",
-     ["front:source", "highlight:???", "back:selection", "phone:"],
-     "main", COVER_VALUE),
+     ["front:source", "highlight:???", "back:selection", "phone:",
+      "add:direct"], "main", COVER_VALUE, "direct"),
     ("speaking", 12, "LSA-Speak",
-     ["front:source", "highlight:mark", "mark:mic", "back:selection", "phone:"],
-     "main", COVER_VALUE),
+     ["front:source", "highlight:mark", "mark:mic", "back:selection",
+      "phone:", "add:direct"], "main", COVER_VALUE, "direct"),
     ("writing", 14, "LSA-ReadWrite",
-     ["front:translation", "back:source-line", "lookup:skipped"],
-     "main", COVER_VALUE),
+     ["front:translation", "back:source-line", "lookup:skipped",
+      "add:direct"], "main", COVER_VALUE, "direct"),
+    # Shift+`A` still opens the Add dialog with the same note (spec:
+    # Extraction commit handoff → User confirms / User cancels).
+    ("writing", 14, "LSA-ReadWrite",
+     ["add:dialog"], "main", COVER_VALUE, "dialog"),
+    # Two-stage dual forms (spec: Two-stage counterpart selection).
+    ("reading", 8, "LSA-ReadWrite",
+     ["stage:1", "front:dual", "back:marked", "add:direct"],
+     "main", COVER_VALUE, "staged"),
+    ("writing", 14, "LSA-ReadWrite",
+     ["stage:1", "front:dual", "back:marked", "add:direct"],
+     "main", COVER_VALUE, "staged"),
+    # Empty-answer refusal for both keys (spec: Empty-answer refusal).
+    ("reading", 5, "LSA-ReadWrite",
+     ["refuse:empty-answer"], "notrans", COVER_VALUE, "refuse-a"),
+    ("writing", 10, "LSA-ReadWrite",
+     ["refuse:empty-answer"], "notrans", COVER_VALUE, "refuse-A"),
     # Cover empty-fallback: an article with an empty Cover extracts "".
     ("reading", 8, "LSA-ReadWrite",
-     ["front:source"], "nocover", ""),
+     ["front:source", "add:direct"], "nocover", "", "direct"),
 ]
+
+# Transient in-page feedback probe (spec: Extraction commit handoff /
+# Empty-answer refusal): the flash element is visible right after a sync
+# commit with the expected copy.
+_JS_FLASH = (
+    "(function(){var e=document.getElementById('flash');"
+    "return JSON.stringify({vis: !!e && !e.hidden,"
+    "text: e ? e.textContent : ''});})()"
+)
+
+
+def _stage2_js(line_no: int) -> str:
+    """Stage-2 step: read the stage diagnostics, then select the
+    counterpart span (chars 0..7 of the revealed secondary line) so the
+    next `a` commits the dual form."""
+    return (
+        "(function(){"
+        f"var row=document.querySelector('[data-line=\"{line_no}\"]');"
+        "if(!row) return JSON.stringify({err:'no-row'});"
+        "var hint=document.querySelector('#toolbar .hint');"
+        "var diag = {stage: window.lsaStage === 1,"
+        "open: row.classList.contains('open'),"
+        "hint: hint ? hint.textContent : '', sel: false};"
+        "var sec=row.querySelector('.secondary');"
+        "if(sec && sec.firstChild){"
+        "var t=sec.firstChild;"
+        "var r=document.createRange(); r.setStart(t,0);"
+        "r.setEnd(t, Math.min(7, t.length));"
+        "var s=getSelection(); s.removeAllRanges(); s.addRange(r);"
+        "document.dispatchEvent(new Event('selectionchange'));"
+        "diag.sel = true;}"
+        "return JSON.stringify(diag);})()"
+    )
 
 
 def _read_add_dialog_cover(new_add_ids):
@@ -781,13 +893,16 @@ def _read_add_dialog_cover(new_add_ids):
 
 
 def check_extract_all_modes(mw, report, done) -> None:
-    """Tasks 5.4 + 5.5 + 3.2 across ALL four modes (+ Cover copy/fallback).
+    """Tasks 5.4 + 5.5 + 3.2 across ALL four modes (+ Cover copy/fallback,
+    `A` dialog commit, two-stage dual forms, empty-answer refusal).
 
-    Per mode: capture selection (fails fast — the reported 'other modes do
-    nothing' bug), fire `a`, assert the Add dialog opened, the mode's
-    progress advanced to the extract line, the per-mode note type was used,
-    the article's Cover was copied into the prefilled note, and no error hit
-    the extract log.
+    Per round: capture the selection (fails fast — the reported 'other
+    modes do nothing' bug), fire `a` (or Shift+`A`), and assert what the
+    round's kind promises: a directly-created note with the mode's note
+    type and Cover, an opened Add dialog with no note yet, a staged dance
+    ending in a dual-form note, or a refusal that writes nothing — plus
+    the mode's progress, the in-page flash where deterministic, and a
+    clean extract log.
     """
     from .practice_dialog import open_dialog
     from .progress import PROGRESS_FIELDS
@@ -797,6 +912,7 @@ def check_extract_all_modes(mw, report, done) -> None:
     articles = {
         "main": _ensure_long_article(col),        # article carries Cover
         "nocover": _ensure_nocover_article(col),  # article Cover is empty
+        "notrans": _ensure_notrans_article(col),  # refusal fixture
     }
     for aid in articles.values():
         for s in PROGRESS_FIELDS:
@@ -808,6 +924,13 @@ def check_extract_all_modes(mw, report, done) -> None:
         "{key:'a',bubbles:true,cancelable:true}));"
         "return 'fired';})()"
     )
+    # Shift+`A` — the Add-dialog commit (spec: Keyboard shortcut triggers
+    # extraction → `A` opens the prefilled Add dialog).
+    fire_js_A = (
+        "(function(){document.dispatchEvent(new KeyboardEvent('keydown',"
+        "{key:'A',shiftKey:true,bubbles:true,cancelable:true}));"
+        "return 'fired';})()"
+    )
 
     def visible_adds(baseline):
         return {
@@ -816,14 +939,18 @@ def check_extract_all_modes(mw, report, done) -> None:
             if "Add" in type(w).__name__ and w.isVisible()
         } - baseline
 
+    def notes_of(nt):
+        return set(col.find_notes(f'note:"{nt}"'))
+
     def finalize():
         note = col.get_note(articles["main"])
         final = {s: get_progress(note, s) for s in PROGRESS_FIELDS}
         result["final_progress"] = final
         # Progress assertions only track the rounds run against the main
-        # article; the Cover fallback round runs on a separate article.
+        # article; the Cover fallback and refusal rounds run elsewhere.
         expected = {
-            m: ln for m, ln, _, _, key, _ in EXTRACT_ROUNDS if key == "main"
+            m: ln for m, ln, _, _, key, _, _ in EXTRACT_ROUNDS
+            if key == "main"
         }
         report["ok"] = all(r.get("ok") for r in result["rounds"]) and all(
             final[s] == expected[s] for s in expected
@@ -834,16 +961,20 @@ def check_extract_all_modes(mw, report, done) -> None:
         if i >= len(EXTRACT_ROUNDS):
             finalize()
             return
-        mode, line, nt, required, art_key, expect_cover = EXTRACT_ROUNDS[i]
+        mode, line, nt, required, art_key, expect_cover, kind = EXTRACT_ROUNDS[i]
+        art_id = articles[art_key]
         state = {
             "mode": mode,
             "line": line,
             "nt": nt,
             "required": required,
-            "art_id": articles[art_key],
+            "art_id": art_id,
             "expect_cover": expect_cover,
+            "kind": kind,
             "round": i,
-            "dlg": open_dialog(None, articles[art_key], mode),
+            "progress_before": get_progress(col.get_note(art_id), mode),
+            "notes_before": notes_of(nt),
+            "dlg": open_dialog(None, art_id, mode),
             "baseline": {
                 id(w)
                 for w in QApplication.topLevelWidgets()
@@ -854,6 +985,16 @@ def check_extract_all_modes(mw, report, done) -> None:
 
     def do_select(state):
         ln = state["line"]
+        # Partial Reading/Writing selections STAGE (spec: Two-stage
+        # counterpart selection), so rounds that must commit in the
+        # single-line form select the WHOLE line; staged rounds select a
+        # partial prompt span, audio rounds keep the partial span (they
+        # never stage).
+        whole = (
+            state["kind"] in ("direct", "dialog")
+            and state["mode"] in ("reading", "writing")
+        )
+        end_js = "r.setEnd(t, t.length);" if whole else "r.setEnd(t, Math.min(7, t.length));"
         js = (
             "(function(){"
             f"var row=document.querySelector('[data-line=\"{ln}\"] .sel-area');"
@@ -863,8 +1004,9 @@ def check_extract_all_modes(mw, report, done) -> None:
             f"var tw=document.querySelector('[data-line=\"{ln}\"] [data-twisty]');"
             "if(tw) tw.click();"
             "var t=row.firstChild;"
-            "var r=document.createRange(); r.setStart(t,0); r.setEnd(t,7);"
-            "var s=getSelection(); s.removeAllRanges(); s.addRange(r);"
+            "var r=document.createRange(); r.setStart(t,0);"
+            + end_js
+            + "var s=getSelection(); s.removeAllRanges(); s.addRange(r);"
             "document.dispatchEvent(new Event('selectionchange'));"
             "return 'sent';})()"
         )
@@ -877,44 +1019,182 @@ def check_extract_all_modes(mw, report, done) -> None:
     def check_selection(state):
         sel = state["dlg"].selection
         state["python_sel"] = sel
-        if not isinstance(sel, dict) or sel.get("line") != state["line"]:
+        if (
+            not isinstance(sel, dict)
+            or sel.get("line") != state["line"]
+            or sel.get("area") != "prompt"
+        ):
             # The reported bug: selection never reaches Python in this mode.
             state["ok"] = False
             state["fail"] = "selection not captured"
+            state["extract_log"] = list(getattr(state["dlg"], "extract_log", []))
             end_round(state)
             return
-        _js(state["dlg"], fire_js, lambda p: on_fired(state, p))
+        js = fire_js_A if state["kind"] in ("dialog", "refuse-A") else fire_js
+        _js(state["dlg"], js, lambda p: on_fired(state, p))
 
     def on_fired(state, payload):
         state["fired"] = payload
-        after_delay(8000, lambda: verify(state))
+        if state["kind"] == "staged":
+            # Stage-1 press: nothing committed yet — probe the stage, then
+            # make the counterpart selection for the second press.
+            after_delay(900, lambda: select_stage2(state))
+        else:
+            after_delay(700, lambda: probe_flash(state))
+
+    def select_stage2(state):
+        _js(state["dlg"], _stage2_js(state["line"]),
+            lambda p: on_stage2(state, p))
+
+    def on_stage2(state, payload):
+        try:
+            d = json.loads(payload)
+        except Exception:
+            d = {}
+        state["stage1_probe"] = d
+        log = list(getattr(state["dlg"], "extract_log", []))
+        state["extract_log"] = log
+        joined = " | ".join(log)
+        stage_ok = (
+            d.get("stage") and d.get("open") and d.get("sel")
+            and "counterpart" in d.get("hint", "")
+            and "stage:1" in joined
+            and not visible_adds(state["baseline"])
+            and not (notes_of(state["nt"]) - state["notes_before"])
+            and get_progress(col.get_note(state["art_id"]), state["mode"])
+            == state["progress_before"]
+        )
+        if not stage_ok:
+            state["ok"] = False
+            state["fail"] = "stage1"
+            end_round(state)
+            return
+
+        def check_sel():
+            sel = state["dlg"].selection
+            state["python_sel"] = sel
+            if (
+                not isinstance(sel, dict)
+                or sel.get("line") != state["line"]
+                or sel.get("area") != "counterpart"
+            ):
+                state["ok"] = False
+                state["fail"] = "stage2-selection"
+                end_round(state)
+                return
+            _js(state["dlg"], fire_js, lambda p: on_fired2(state, p))
+
+        after_delay(600, check_sel)
+
+    def on_fired2(state, payload):
+        state["fired2"] = payload
+        after_delay(700, lambda: probe_flash(state))
+
+    def probe_flash(state):
+        _js(state["dlg"], _JS_FLASH, lambda p: on_flash(state, p))
+
+    def on_flash(state, payload):
+        try:
+            state["flash"] = json.loads(payload)
+        except Exception:
+            state["flash"] = None
+        # Audio rounds still wait on the background phonetics lookup (the
+        # historical 8 s budget); the synchronous modes commit at once.
+        wait = 7300 if state["mode"] in ("listening", "speaking") else 3300
+        after_delay(wait, lambda: verify(state))
 
     def verify(state):
+        kind = state["kind"]
         new_add = visible_adds(state["baseline"])
         state["add_opened"] = bool(new_add)
-        note = col.get_note(state["art_id"])
-        state["progress"] = get_progress(note, state["mode"])
+        art_note = col.get_note(state["art_id"])
+        state["progress"] = get_progress(art_note, state["mode"])
         state["extract_log"] = list(getattr(state["dlg"], "extract_log", []))
-        state["cover"] = _read_add_dialog_cover(new_add)
-        state["ok"] = (
-            bool(new_add)
-            and state["progress"] == state["line"]
-            and f"note_type:{state['nt']}" in state["extract_log"]
-            and state["cover"] == state["expect_cover"]
-            and not any("ERR:" in e for e in state["extract_log"])
-            and all(
-                tok in " | ".join(state["extract_log"])
-                for tok in state["required"]
+        joined = " | ".join(state["extract_log"])
+        new_notes = notes_of(state["nt"]) - state["notes_before"]
+        state["new_notes"] = len(new_notes)
+        no_err = not any("ERR:" in e for e in state["extract_log"])
+        tokens_ok = all(tok in joined for tok in state["required"])
+        state["cover"] = None
+
+        if kind == "dialog":
+            state["cover"] = _read_add_dialog_cover(new_add)
+            state["ok"] = (
+                bool(new_add)
+                and not new_notes
+                and state["progress"] == state["line"]
+                and f"note_type:{state['nt']}" in joined
+                and state["cover"] == state["expect_cover"]
+                and no_err
+                and tokens_ok
             )
-        )
+        elif kind.startswith("refuse"):
+            # spec: Empty-answer refusal — no note, no dialog, no progress.
+            state["cover"] = ""
+            state["ok"] = (
+                not new_add
+                and not new_notes
+                and state["progress"] == 0
+                and no_err
+                and tokens_ok
+            )
+        else:
+            # direct | staged: the note must exist in the collection.
+            note = None
+            front = back = ""
+            if len(new_notes) == 1:
+                try:
+                    note = col.get_note(next(iter(new_notes)))
+                    front = note["Front"]
+                    back = note["Back"]
+                    state["cover"] = note["Cover"]
+                except (KeyError, IndexError):
+                    note = None
+            if kind == "staged":
+                fields_ok = (
+                    "<mark>???</mark>" in front and "(" in front
+                    and "<mark>" in back
+                )
+            else:
+                fields_ok = "<mark>" in front and back.strip() != ""
+            state["ok"] = (
+                not new_add
+                and len(new_notes) == 1
+                and note is not None
+                and state["progress"] == state["line"]
+                and f"note_type:{state['nt']}" in joined
+                and state["cover"] == state["expect_cover"]
+                and fields_ok
+                and no_err
+                and tokens_ok
+            )
+
+        # In-page feedback (spec: Extraction commit handoff / Empty-answer
+        # refusal) — asserted only where timing is deterministic (the
+        # synchronous modes; audio commits wait on the lookup).
+        flash = state.get("flash")
+        if flash is not None and state["mode"] in ("reading", "writing"):
+            if kind == "dialog":
+                state["ok"] = state["ok"] and not flash.get("vis")
+            elif kind.startswith("refuse"):
+                state["ok"] = (
+                    state["ok"] and flash.get("vis")
+                    and "counterpart" in flash.get("text", "")
+                )
+            else:
+                state["ok"] = (
+                    state["ok"] and flash.get("vis")
+                    and "Added" in flash.get("text", "")
+                )
         end_round(state)
 
     def end_round(state):
         entry = {
             k: state[k]
             for k in (
-                "mode", "line", "add_opened", "progress", "cover",
-                "expect_cover", "extract_log", "python_sel", "ok", "fail",
+                "mode", "line", "kind", "add_opened", "progress", "cover",
+                "expect_cover", "new_notes", "stage1_probe", "extract_log",
+                "python_sel", "ok", "fail",
             )
             if k in state
         }
@@ -1070,7 +1350,11 @@ def check_learned_style(mw, report, done) -> None:
         "(function(){"
         "var row=document.querySelector('[data-line=\"20\"] .sel-area');"
         "var t=row.firstChild; var r=document.createRange();"
-        "r.setStart(t,0); r.setEnd(t,7);"
+        # Whole line: a partial Reading selection would STAGE (spec:
+        # Two-stage counterpart selection) and never commit — this check
+        # verifies live darkening after a commit, so it extracts the whole
+        # line in the single-line form.
+        "r.setStart(t,0); r.setEnd(t, t.length);"
         "var s=getSelection(); s.removeAllRanges(); s.addRange(r);"
         "document.dispatchEvent(new Event('selectionchange'));"
         "document.dispatchEvent(new KeyboardEvent('keydown',"
@@ -1086,6 +1370,7 @@ def check_learned_style(mw, report, done) -> None:
         }
         note = col.get_note(art)
         d["add_opened"] = bool(visible)
+        d["log"] = list(getattr(state["dlg_b"], "extract_log", []))
         d["progress"] = get_progress(note, "reading")
         _js(state["dlg_b"], js_b3, lambda p: ev_b3(json.loads(p), visible))
 
@@ -1108,7 +1393,10 @@ def check_learned_style(mw, report, done) -> None:
         result["live_dark"]["ok"] = d["ok"]
         result["live_dark"]["detail"] = d
         result["extract"]["ok"] = (
-            result["extract"]["add_opened"]
+            # `a` commits directly: NO Add dialog, the note exists
+            # (spec: Extraction commit handoff → Direct add creates the note).
+            not result["extract"]["add_opened"]
+            and "add:direct" in " | ".join(result["extract"]["log"])
             and result["extract"]["progress"] == 20
         )
         try:
@@ -1664,7 +1952,10 @@ def check_keyboard_nav(mw, report, done) -> None:
         }
         result["extract"] = entry
         ok = (
-            bool(new_add)
+            # `a` commits directly — no Add dialog (spec: Extraction commit
+            # handoff → Direct add creates the note).
+            not new_add
+            and "add:direct" in " | ".join(entry["extract_log"])
             and entry["progress"] == 1                  # wrote line 1
             and "start:line=1" in " | ".join(entry["extract_log"])
             and not any("ERR:" in e for e in entry["extract_log"])

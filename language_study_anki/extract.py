@@ -1,11 +1,33 @@
-"""Extraction flow: selection → prefilled Add dialog (spec: practice-extract).
+"""Extraction flow: selection → staged/direct commit (spec: practice-extract).
 
-Ports the reference app's per-mode extract behavior without AnkiConnect:
+Modes and note forms:
 
-  reading   LSA-ReadWrite  Front=source ctx + <mark>   Back=youdao/translation
-  writing   LSA-ReadWrite  Front=source ctx + TRANSLATION<mark> Back=source line (no lookup)
-  listening LSA-Listen     Front=source ctx, sel→???    Back=selected  Phone=phonetics
-  speaking  LSA-Speak      Front=source ctx + <mark>    Back=selected  Phone=phonetics
+  reading   LSA-ReadWrite  single (whole line): Front = src ctx + <mark>
+                           Back = translation line; no lookup.
+                           dual (staged): + parenthesized answer line with
+                           <mark>???</mark> on Front, Back = answer line
+                           with <mark>.
+  writing   LSA-ReadWrite  single: Front = src ctx + TRANSLATION<mark>,
+                           Back = source line; no lookup.
+                           dual:   + parenthesized masked source line,
+                           Back = source line with <mark>.
+  listening LSA-Listen     Front = src ctx, sel→???   Back = selected
+                           Phone = Youdao phonetics (the only lookup left)
+  speaking  LSA-Speak      Front = src ctx + <mark>🎤sel🎤</mark>
+                           Back = selected            Phone = phonetics
+
+Commit paths (spec: Extraction commit handoff):
+  `a`  → direct add: col.add_note(...) + mw.reset() + in-page flash
+         (the backend records the undo entry itself — design D7; do NOT
+         use mw.checkpoint, it is a dead stub on Anki 26.x)
+  `A`  → Anki's Add dialog, prefilled; the note exists only on confirm
+
+Staging (spec: Two-stage counterpart selection): a partial Reading/Writing
+selection stages on the first press (stash + page-side reveal/hint); the
+counterpart selection commits the dual form; a press with no selection
+cancels the stage. An empty answer line refuses the extraction entirely
+(spec: Empty-answer refusal). Whole-line selections commit immediately in
+the single-line form; Listening/Speaking never stage.
 
 Every extract also carries the article's Title, Url, and Cover (empty when
 the article carries no Cover value).
@@ -15,9 +37,10 @@ The extract-time progress write is the ONLY progress write path (D8).
 
 from __future__ import annotations
 
+import json
 import traceback
 
-from .field_builder import build_front, resolve_back
+from .field_builder import build_back_marked, build_front, resolve_back
 from .progress import set_progress_at_least
 from .provisioning import MODE_NOTETYPE
 from .provisioning_ui import ensure_provisioned
@@ -52,35 +75,254 @@ def _log(dialog, msg: str) -> None:
     log.append(msg)
 
 
-def run_extract(dialog) -> None:
-    """Bare `a` shortcut handler. No selection → nothing happens (spec scenario)."""
-    sel = dialog.selection
+def _run_js(dialog, script: str) -> None:
+    try:
+        dialog.web.page().runJavaScript(script)
+    except Exception:
+        pass  # page feedback must never break an extraction
+
+
+def _flash(dialog, msg: str, kind: str = "ok", ms: int = 2200) -> None:
+    """Transient in-page feedback (spec: Extraction commit handoff /
+    Empty-answer refusal): success is green, refusal is red."""
+    _run_js(
+        dialog,
+        "window.lsaFlash && window.lsaFlash("
+        + json.dumps(msg)
+        + f", {ms}, {json.dumps(kind)})",
+    )
+
+
+def _stage_start(dialog, line_no: int) -> None:
+    _run_js(dialog, f"window.lsaStageStart && window.lsaStageStart({line_no})")
+
+
+def _stage_end(dialog) -> None:
+    # Idempotent page-side: clears the flag, rolls back the reveal the stage
+    # performed, restores the toolbar hint (spec: Second shortcut press with
+    # no selection cancels the stage).
+    _run_js(dialog, "window.lsaStageEnd && window.lsaStageEnd()")
+
+
+def _sel_desc(sel) -> str:
     if not sel:
+        return "-"
+    return (
+        f"line={sel.get('line')} area={sel.get('area') or 'prompt'} "
+        f"text={str(sel.get('text'))[:30]!r}"
+    )
+
+
+def _prompt_and_answer(mode: str, lines: list[str], translations: list[str]):
+    """(prompt list, answer list) for the mode — mirrors the page's areas.
+
+    The prompt is the line the selection is made on (`.sel-area`): the
+    translation in Writing-with-translations, the source otherwise (Reading
+    and degenerate Writing). The answer is the counterpart line that becomes
+    `Back` (and the masked line on a dual Front).
+    """
+    if mode == "writing" and translations:
+        return translations, lines
+    return lines, translations
+
+
+def run_extract(dialog, via_dialog: bool = False) -> None:
+    """`a` (direct) / Shift+`A` (Add dialog) shortcut handler.
+
+    Entry for both commit paths; the stage state machine decides between
+    staging, cancelling, refusing, and committing (spec: practice-extract →
+    Keyboard shortcut triggers extraction / Two-stage counterpart selection).
+    """
+    sel = dialog.selection
+    stage = getattr(dialog, "stage", None)
+    if stage is None and not sel:
         _log(dialog, "noop:no-selection")
         return
-    _log(dialog, f"start:line={sel.get('line')} text={str(sel.get('text'))[:30]!r}")
+    # `start:line=N` stays stable for the in-Anki self-test's subset
+    # assertions; via/area/stage are new diagnostic fields.
+    _log(
+        dialog,
+        f"start:line={sel.get('line') if sel else '-'} "
+        f"via={'dialog' if via_dialog else 'direct'} "
+        f"area={(sel.get('area') or 'prompt') if sel else '-'} "
+        f"stage={stage.get('line') if stage else '-'} "
+        f"text={str(sel.get('text'))[:30] if sel else ''!r}",
+    )
     try:
-        _start(dialog, sel)
+        _route(dialog, sel, stage, via_dialog)
     except Exception:
-        _log(dialog, "ERR:_start " + traceback.format_exc())
+        _log(dialog, "ERR:_route " + traceback.format_exc())
         print("language_study_anki: extract failed:\n" + traceback.format_exc())
 
 
-def _start(dialog, sel: dict) -> None:
+def _route(dialog, sel: dict | None, stage: dict | None, via_dialog: bool) -> None:
+    mode = dialog.mode
+    lines = dialog._lines
+    translations = dialog._translations
+
+    if stage is not None:
+        step = _stage_step(dialog, sel, stage, via_dialog)
+        if step == "handled":
+            return
+        # "dropped": another line's selection discarded the stage — the
+        # press now behaves as a fresh stage-0 with this selection.
+        stage = None
+
+    if not sel:
+        _log(dialog, "noop:no-selection")
+        return
+    if (sel.get("area") or "prompt") == "counterpart":
+        # Stage-0 counterpart-only selection: nothing to pair with (the old
+        # whole-line misread of this case is gone — spec: Selection capture).
+        _log(dialog, "noop:counterpart-unstaged")
+        return
+
+    line_no = int(sel["line"])
+    start = int(sel["start"])
+    end = int(sel["end"])
+
+    if mode in _AUDIO_MODES:
+        # Notes unchanged; never stage; Back is the selection itself, so the
+        # empty-answer refusal does not apply (spec: Empty-answer refusal).
+        _start_audio_extract(dialog, sel, via_dialog)
+        return
+
+    # Reading/Writing: no Youdao lookup at extract time (spec: Dictionary
+    # lookup failure tolerance → Reading extraction performs no lookup).
+    _log(dialog, f"lookup:skipped({mode})")
+
+    prompt_list, answer_list = _prompt_and_answer(mode, lines, translations)
+    if not 1 <= line_no <= len(prompt_list):
+        raise ValueError(f"prompt line {line_no} out of range")
+    prompt_line = prompt_list[line_no - 1]
+    answer = answer_list[line_no - 1] if line_no <= len(answer_list) else ""
+
+    if not answer.strip():
+        _refuse(dialog)
+        return
+
+    if start == 0 and end == len(prompt_line):
+        # spec: Whole-line selection extracts — immediate single-line form.
+        _commit_line_single(dialog, sel, via_dialog)
+        return
+
+    # spec: Partial selection stages instead of committing.
+    dialog.stage = {"line": line_no, "sel": sel}
+    _log(dialog, "stage:1")
+    _stage_start(dialog, line_no)
+
+
+def _stage_step(dialog, sel, stage: dict, via_dialog: bool) -> str:
+    """One press while staged (design D4). Returns 'handled' or 'dropped'."""
+    if not sel:
+        # spec: Second shortcut press with no selection cancels the stage.
+        _cancel_stage(dialog)
+        return "handled"
+    if int(sel["line"]) != stage["line"]:
+        # spec: Selection on another line discards the stage; fall through
+        # and treat this selection as a fresh stage-0.
+        _cancel_stage(dialog)
+        return "dropped"
+    if (sel.get("area") or "prompt") == "prompt":
+        # spec: Re-selecting the prompt line replaces the staged selection.
+        dialog.stage = dict(stage, sel=sel)
+        _log(dialog, "stage:replace")
+        return "handled"
+    # spec: Counterpart selection commits the dual form.
+    _commit_dual(dialog, stage, sel, via_dialog)
+    return "handled"
+
+
+def _cancel_stage(dialog) -> None:
+    dialog.stage = None
+    _log(dialog, "stage:cancel")
+    _stage_end(dialog)
+
+
+def _refuse(dialog) -> None:
+    # spec: Empty-answer refusal — nothing constructed, no dialog, no
+    # progress, transient in-page message.
+    dialog.stage = None
+    _log(dialog, "refuse:empty-answer")
+    _stage_end(dialog)
+    _flash(dialog, "No counterpart line", kind="warn", ms=2600)
+
+
+def _commit_line_single(dialog, sel: dict, via_dialog: bool) -> None:
+    """Single-line form for Reading/Writing whole-line selections."""
+    mode = dialog.mode
+    lines = dialog._lines
+    translations = dialog._translations
+    line_no = int(sel["line"])
+    start = int(sel["start"])
+    end = int(sel["end"])
+
+    if mode == "writing":
+        front = build_front(
+            translations, line_no, start, end, context_source=lines
+        )
+        back = lines[line_no - 1] if 1 <= line_no <= len(lines) else ""
+        kinds = "front:translation back:source-line highlight:mark"
+    else:
+        front = build_front(lines, line_no, start, end)
+        back = resolve_back(translations, line_no)
+        kinds = "front:source highlight:mark back:translation-line"
+    _log(dialog, f"fields {kinds}")
+    _finish(dialog, front, back, "", via_dialog, line_no)
+
+
+def _commit_dual(dialog, stage: dict, sel: dict, via_dialog: bool) -> None:
+    """Dual form: staged prompt span + counterpart span (spec: Prefilled
+    note content → Dual form)."""
+    mode = dialog.mode
+    lines = dialog._lines
+    translations = dialog._translations
+    line_no = int(stage["line"])
+    p_sel = stage["sel"]
+    p_start, p_end = int(p_sel["start"]), int(p_sel["end"])
+    c_start, c_end = int(sel["start"]), int(sel["end"])
+
+    _prompt_list, answer_list = _prompt_and_answer(mode, lines, translations)
+    answer = answer_list[line_no - 1] if line_no <= len(answer_list) else ""
+    if not answer.strip():
+        # The answer line vanished between staging and committing.
+        _refuse(dialog)
+        return
+
+    counterpart = (answer, c_start, c_end)
+    if mode == "writing":
+        front = build_front(
+            translations,
+            line_no,
+            p_start,
+            p_end,
+            context_source=lines,
+            counterpart=counterpart,
+        )
+    else:
+        front = build_front(
+            lines, line_no, p_start, p_end, counterpart=counterpart
+        )
+    back = build_back_marked(answer, c_start, c_end)
+    _log(dialog, f"fields front:dual back:marked lookup:skipped({mode})")
+
+    # The stage is over before the commit: page visuals (flag, hint, the
+    # reveal the stage performed) return to pre-stage state.
+    dialog.stage = None
+    _stage_end(dialog)
+    _finish(dialog, front, back, "", via_dialog, line_no)
+
+
+def _start_audio_extract(dialog, sel: dict, via_dialog: bool) -> None:
+    """Listening/Speaking: phonetics lookup in the background; the note
+    itself needs no lookup (the only Youdao use left — spec: Dictionary
+    lookup failure tolerance)."""
     from aqt import mw
 
-    if dialog.mode == "writing" and dialog._translations:
-        # Flutter parity: writing performs no dictionary lookup.
-        _log(dialog, "lookup:skipped(writing)")
-        try:
-            _open_add_dialog(dialog, sel, None)
-            _log(dialog, "done")
-        except Exception:
-            _log(dialog, "ERR:finalize " + traceback.format_exc())
-        return
+    _log(dialog, f"lookup:start {_sel_desc(sel)}")
     mw.taskman.run_in_background(
         lambda: _lookup(sel["text"]),
-        lambda result: _on_entries(dialog, sel, result),
+        lambda result: _on_audio_entries(dialog, sel, result, via_dialog),
     )
 
 
@@ -93,7 +335,7 @@ def _lookup(text: str):
         return youdao.LookupResult((), ())  # never interrupt extraction
 
 
-def _on_entries(dialog, sel: dict, result_or_future) -> None:
+def _on_audio_entries(dialog, sel: dict, result_or_future, via_dialog: bool) -> None:
     try:
         from . import youdao
 
@@ -108,43 +350,15 @@ def _on_entries(dialog, sel: dict, result_or_future) -> None:
             f"lookup:{len(result.entries)} entries phon:{len(result.phonetics)}"
             + (f" err:{reason}" if reason else ""),
         )
-        _open_add_dialog(dialog, sel, result)
-        _log(dialog, "done")
-    except Exception:
-        _log(dialog, "ERR:finalize " + traceback.format_exc())
-        print("language_study_anki: extract finalize failed:\n" + traceback.format_exc())
 
-
-def _open_add_dialog(dialog, sel: dict, result) -> None:
-    from aqt import dialogs, mw
-
-    col = mw.col
-    article = dialog._article
-    mode = dialog.mode
-    line_no = int(sel["line"])
-    start = int(sel["start"])
-    end = int(sel["end"])
-    lines = dialog._lines
-    translations = dialog._translations
-
-    entries = list(result.entries) if result is not None else []
-    phone = ""
-    if result is not None and mode in _AUDIO_MODES:
-        from . import youdao
-
-        phone = youdao.format_phonetics(result.phonetics)
-
-    if mode == "writing" and translations:
-        if not 1 <= line_no <= len(translations):
-            raise ValueError(f"translation line {line_no} out of range")
-        front = build_front(translations, line_no, start, end, context_source=lines)
-        back = lines[line_no - 1] if 1 <= line_no <= len(lines) else ""
-        kinds = "front:translation back:source-line highlight:mark"
-    else:
+        mode = dialog.mode
+        line_no = int(sel["line"])
+        start = int(sel["start"])
+        end = int(sel["end"])
         highlight = "???" if mode == "listening" else ""
         mic = mode == "speaking"
         front = build_front(
-            lines,
+            dialog._lines,
             line_no,
             start,
             end,
@@ -152,18 +366,28 @@ def _open_add_dialog(dialog, sel: dict, result) -> None:
             mark_prefix=_SPEAKING_MARK_PREFIX if mic else "",
             mark_suffix=_SPEAKING_MARK_SUFFIX if mic else "",
         )
-        if mode in _AUDIO_MODES:
-            back = sel["text"]
-            kinds = "back:selection"
-        else:
-            back = resolve_back(entries, translations, line_no)
-            kinds = "back:youdao" if entries else "back:fallback"
+        back = sel["text"]
+        phone = youdao.format_phonetics(result.phonetics)
         kinds = (
-            "front:source highlight:" + ("???" if mode == "listening" else "mark")
+            "front:source highlight:"
+            + ("???" if mode == "listening" else "mark")
             + (" mark:mic" if mic else "")
-            + " " + kinds
+            + " back:selection"
         )
-    _log(dialog, f"fields {kinds} phone:{len(phone)}")
+        _log(dialog, f"fields {kinds} phone:{len(phone)}")
+        _finish(dialog, front, back, phone, via_dialog, line_no)
+    except Exception:
+        _log(dialog, "ERR:finalize " + traceback.format_exc())
+        print("language_study_anki: extract finalize failed:\n" + traceback.format_exc())
+
+
+def _finish(dialog, front: str, back: str, phone: str, via_dialog: bool, line_no: int) -> None:
+    """Provision → build the note → commit (direct or dialog) → progress."""
+    from aqt import mw
+
+    col = mw.col
+    article = dialog._article
+    mode = dialog.mode
 
     prov = ensure_provisioned(
         col,
@@ -175,7 +399,7 @@ def _open_add_dialog(dialog, sel: dict, result) -> None:
         ),
     )
     if prov is None:
-        # Spec: declining cancels the extraction — no Add dialog, no note.
+        # Spec: declining cancels the extraction — no note, no dialog.
         _log(dialog, "provision:declined")
         from aqt.qt import QMessageBox
 
@@ -207,19 +431,26 @@ def _open_add_dialog(dialog, sel: dict, result) -> None:
         except KeyError:
             _log(dialog, f"WARN:field-missing:{fname}")
 
-    add_dlg = dialogs.open("AddCards", mw)
-    try:
-        add_dlg.set_note(note, deck_id=prov["extract_deck_id"])
-    except TypeError:
-        add_dlg.set_note(note, prov["extract_deck_id"])
+    if via_dialog:
+        from aqt import dialogs
+
+        add_dlg = dialogs.open("AddCards", mw)
+        try:
+            add_dlg.set_note(note, deck_id=prov["extract_deck_id"])
+        except TypeError:
+            add_dlg.set_note(note, prov["extract_deck_id"])
+        _log(dialog, "add:dialog")
+    else:
+        # Direct add (spec: Extraction commit handoff). The backend records
+        # the undo entry itself on Anki 26.x (design D7 — spike result);
+        # mw.checkpoint is a dead stub there and must not be used.
+        col.add_note(note, prov["extract_deck_id"])
+        mw.reset()
+        _log(dialog, "add:direct")
+        _flash(dialog, f"Added · line {line_no}", kind="ok")
 
     # Progress: extract-time write — the only write path (D8 / spec).
     set_progress_at_least(article, mode, line_no)
     _log(dialog, f"progress:{mode}>={line_no}")
     # Reflect the new progress immediately in the open practice dialog.
-    try:
-        dialog.web.page().runJavaScript(
-            f"window.markLearnedUpTo && window.markLearnedUpTo({line_no})"
-        )
-    except Exception:
-        pass
+    _run_js(dialog, f"window.markLearnedUpTo && window.markLearnedUpTo({line_no})")

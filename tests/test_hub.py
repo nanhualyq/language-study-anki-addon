@@ -526,8 +526,11 @@ class KeyboardLayerTests(unittest.TestCase):
             "lsa:play:", "lsa:back",
         ):
             self.assertIn(token, html)
-        # the bare-`a` extract shortcut survives unchanged
-        self.assertIn("pycmd('lsa:extract')", html)
+        # the extract shortcuts dispatch direct vs dialog by Shift (spec:
+        # practice-extract → Keyboard shortcut triggers extraction)
+        self.assertIn(
+            "pycmd(e.shiftKey ? 'lsa:extract:dialog' : 'lsa:extract')", html
+        )
         # the toolbar hint advertises the keyboard layer (spec scenario)
         self.assertIn("whole line", html)
 
