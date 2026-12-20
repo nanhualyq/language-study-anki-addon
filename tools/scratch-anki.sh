@@ -27,19 +27,9 @@ for arg in "$@"; do
 done
 
 if [ "$FRESH" = 1 ]; then
-  # Drop the tts-runtime junction first: rm -rf must not descend into it.
-  if [ -e "$BASE/addons21/tts-runtime" ]; then
-    powershell -NoProfile -Command "(Get-Item -LiteralPath '$(cygpath -w "$BASE/addons21/tts-runtime")').Delete()" 2>/dev/null || true
-  fi
   rm -rf "$BASE"
 fi
 mkdir -p "$BASE/addons21"
-
-# Link the TTS sidecar runtime (~1.3 GB, built by tools/setup-tts-runtime.sh)
-# from the project — it sits BESIDE the add-on copy, so nothing copies it.
-if [ -d "$REPO/tts-runtime" ] && [ ! -e "$BASE/addons21/tts-runtime" ]; then
-  powershell -NoProfile -Command "New-Item -ItemType Junction -Path '$(cygpath -w "$BASE/addons21/tts-runtime")' -Target '$(cygpath -w "$REPO/tts-runtime")' | Out-Null"
-fi
 
 # A base that has prefs21.db (firstRun=False, profile 'dev' registered) but
 # no profile directory makes Anki re-create the profile silently on launch —
@@ -49,9 +39,23 @@ if [ ! -f "$BASE/prefs21.db" ]; then
   cp "$REPO/tools/scratch-prefs21.db" "$BASE/prefs21.db"
 fi
 
-# Fresh copy of the addon each run (Anki writes meta.json into it).
+# Fresh copy of the addon each run (Anki writes meta.json into it), but
+# keep the installed copy's meta.json — it holds the Add-ons → Configure
+# overrides the user set (e.g. ttsRuntimePath/ttsVoice). Same
+# read-meta → replace → write-meta order Anki's own .ankiaddon installer
+# uses (aqt.addons AddonManager.install), so a configured path survives
+# every scratch launch instead of silently falling back to SAPI.
+META="$BASE/addons21/language_study_anki/meta.json"
+SAVED_META=""
+if [ -f "$META" ]; then
+  SAVED_META="$(mktemp)"
+  cp "$META" "$SAVED_META"
+fi
 rm -rf "$BASE/addons21/language_study_anki"
 cp -r "$REPO/language_study_anki" "$BASE/addons21/language_study_anki"
+if [ -n "$SAVED_META" ]; then
+  mv "$SAVED_META" "$META"
+fi
 find "$BASE/addons21" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
 rm -f "$MARKER" "$RESULTS" "$LOG"
 

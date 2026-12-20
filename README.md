@@ -79,11 +79,19 @@ tools/setup-tts-runtime.sh    # idempotent; re-run to repair/upgrade
 ```
 
 It fills `tts-runtime/` (venv ≈ 1.3 GB + 91 MB weights) in the project —
-git-ignored, never copied by deploy/scratch (they link to it). The add-on
-resolves it through `config.json` → `ttsRuntimePath` (default
-`../tts-runtime`; editable via Add-ons → Configure, together with the
-`ttsVoice` key). Without a runtime, per-line TTS degrades to Anki's
-built-in engine — nothing else is affected.
+git-ignored and never copied by deploy/scratch. The add-on finds it via
+`config.json` → `ttsRuntimePath`: default `../tts-runtime` (sibling of the
+add-on folder), or an absolute path set per install under Add-ons →
+Configure (together with the `ttsVoice` key). Nothing is auto-linked, so
+an install without a configured path simply falls back to Anki's built-in
+engine — nothing else is affected.
+
+To reinstall by hand or share the add-on, pack Anki's standard package
+(config and `user_files/` are preserved by Anki on upgrade):
+
+```
+tools/pack-addon.sh        # → dist/language_study_anki.ankiaddon (git-ignored)
+```
 
 No configuration needed — the addon asks once before creating its note
 types, and adopts any note types or decks you already have by name.

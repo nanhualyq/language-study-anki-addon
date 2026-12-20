@@ -12,6 +12,9 @@ tts-runtime/
 # pip scratch dirs — leak only if a pip run is killed mid-flight
 pip-*/
 
+# Packed add-on releases (tools/pack-addon.sh)
+dist/
+
 # OpenSpec
 openspec/changes/*/.openspec.yaml.bak
 
