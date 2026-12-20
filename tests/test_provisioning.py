@@ -16,6 +16,7 @@ from language_study_anki.provisioning import (
     ARTICLE_NOTE_TYPE,
     EXTRACT_DECK,
     EXTRACT_NOTE_TYPES,
+    EXTRACT_TEMPLATES,
     _create_article_model,
     _create_extract_model,
     build_confirm_message,
@@ -129,6 +130,35 @@ types add Phone (change: rename-extract-note-types-add-cover)."""
             self.assertIn("Phone", fields)
 
 
+class AudioTemplateTests(unittest.TestCase):
+    """Change add-tts-audio-field-to-extract: persistent Audio first, then
+    the built-in tts tag (same position as before)."""
+
+    def test_listen_qfmt_prefers_audio_before_tts(self):
+        qfmt = EXTRACT_TEMPLATES["LSA-Listen"]["qfmt"]
+        self.assertIn(
+            "{{#Audio}}{{Audio}}{{/Audio}}{{^Audio}}{{tts en_US :Back}}{{/Audio}}",
+            qfmt,
+        )
+
+    def test_speak_afmt_prefers_audio_before_tts(self):
+        afmt = EXTRACT_TEMPLATES["LSA-Speak"]["afmt"]
+        self.assertIn(
+            "{{#Audio}}{{Audio}}{{/Audio}}{{^Audio}}{{tts en_US :Back}}{{/Audio}}",
+            afmt,
+        )
+
+    def test_readwrite_has_no_audio_markup(self):
+        spec = EXTRACT_TEMPLATES["LSA-ReadWrite"]
+        self.assertNotIn("Audio", spec["qfmt"])
+        self.assertNotIn("Audio", spec["afmt"])
+
+    def test_audio_types_carry_audio_field(self):
+        for name in ("LSA-Listen", "LSA-Speak"):
+            self.assertIn("Audio", required_extract_fields(name))
+        self.assertNotIn("Audio", required_extract_fields("LSA-ReadWrite"))
+
+
 class _FakeModelMgr:
     """Minimal model manager exercising ensure_extract_notetype's additive
     repair path: by_name / new / add_field / new_field / update_dict only."""
@@ -225,6 +255,9 @@ _PROD_HEADER = (
 # snapshot: the cover is wrapped in <p> (paragraph spacing from the text
 # above) instead of the original glued-on <br> variant.
 _PROD_COVER = "{{#Cover}}<p>{{Cover}}</p>{{/Cover}}\n"
+# Persistent Audio field first, built-in tts tag as the fallback
+# (change: add-tts-audio-field-to-extract).
+_PROD_AUDIO_BLOCK = "{{#Audio}}{{Audio}}{{/Audio}}{{^Audio}}{{tts en_US :Back}}{{/Audio}}"
 
 
 class ProductionParityTest(unittest.TestCase):
@@ -280,17 +313,18 @@ class ProductionParityTest(unittest.TestCase):
         m = self._build("LSA-Listen")
         self.assertEqual(
             [f["name"] for f in m["flds"]],
-            ["Front", "Back", "Phone", "Url", "Title", "Cover"],
+            ["Front", "Back", "Phone", "Url", "Title", "Cover", "Audio"],
         )
         self.assertEqual(
             self._sticky(m),
-            {"Front": True, "Back": True, "Phone": False, "Url": True, "Title": True, "Cover": False},
+            {"Front": True, "Back": True, "Phone": False, "Url": True, "Title": True, "Cover": False, "Audio": False},
         )
         self.assertEqual(m["sortf"], 0)  # Front
         self.assertEqual(m["css"], _PROD_CSS_EXTRACT)
         t = m["tmpls"][0]
         self.assertEqual(
-            t["qfmt"], _PROD_HEADER + "{{Front}}\n<br>\n{{tts en_US :Back}}\n\n" + _PROD_COVER
+            t["qfmt"],
+            _PROD_HEADER + "{{Front}}\n<br>\n" + _PROD_AUDIO_BLOCK + "\n\n" + _PROD_COVER,
         )
         self.assertEqual(
             t["afmt"], "{{FrontSide}}\n\n<hr id=answer>\n\n{{Back}}\n\n<p>{{Phone}}</p>"
@@ -301,12 +335,13 @@ class ProductionParityTest(unittest.TestCase):
         m = self._build("LSA-Speak")
         self.assertEqual(
             [f["name"] for f in m["flds"]],
-            ["Front", "Back", "Phone", "Url", "Title", "Cover"],
+            ["Front", "Back", "Phone", "Url", "Title", "Cover", "Audio"],
         )
         t = m["tmpls"][0]
         self.assertEqual(t["qfmt"], _PROD_HEADER + "{{Front}}\n\n" + _PROD_COVER)
         self.assertEqual(
-            t["afmt"], "{{FrontSide}}\n\n<hr id=answer>\n\n{{tts en_US :Back}}\n\n<p>{{Phone}}</p>"
+            t["afmt"],
+            "{{FrontSide}}\n\n<hr id=answer>\n\n" + _PROD_AUDIO_BLOCK + "\n\n<p>{{Phone}}</p>",
         )
         self.assertEqual(t["bqfmt"], "{{Front}}")
         self.assertEqual(m["css"], _PROD_CSS_EXTRACT)

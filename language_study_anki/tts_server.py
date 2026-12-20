@@ -153,11 +153,18 @@ def main(argv: list[str] | None = None) -> int:
 
     # torch._dynamo (pulled in by transformers/BART) calls
     # tempfile.gettempdir() at import time.  Anki-launched sidecar
-    # processes sometimes have no usable default temp dir; prefer the OS
-    # temp dir and fall back to a directory inside the runtime only when
-    # the OS one is missing or unwritable.
-    _os_temp = Path(tempfile.gettempdir())
-    if not (_os_temp.exists() and os.access(_os_temp, os.W_OK)):
+    # processes sometimes have no usable default temp dir — there
+    # gettempdir() itself RAISES FileNotFoundError, so probe inside
+    # try/except: prefer the OS temp dir when it works, fall back to a
+    # directory inside the runtime otherwise.
+    _tmp_ok = False
+    _os_temp = None
+    try:
+        _os_temp = Path(tempfile.gettempdir())
+        _tmp_ok = _os_temp.exists() and os.access(_os_temp, os.W_OK)
+    except Exception:
+        _tmp_ok = False
+    if not _tmp_ok:
         tmp_dir = cache_dir / "tmp"
         tmp_dir.mkdir(parents=True, exist_ok=True)
         os.environ["TEMP"] = str(tmp_dir)
@@ -166,6 +173,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         log(f"using OS temp dir {_os_temp}")
     # Windows pipes default to the locale codec; both ends speak UTF-8.
+    sys.stdin.reconfigure(encoding="utf-8")
     sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     sys.stderr.reconfigure(encoding="utf-8")
 

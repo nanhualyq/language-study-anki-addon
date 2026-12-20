@@ -36,6 +36,11 @@ Ported from the reference implementation `../my_english_ankier_flutter`; see
 
   Every extract also carries the source article's `Title`, `Url`, and `Cover`
   values (`Cover` is empty when the article carries none).
+  Listening/Speaking extracts additionally carry an `Audio` field with a
+  synthesized wav of `Back` (`[sound:<hash>.wav]` in `collection.media`, dedup
+  by content hash; synthesis failure leaves it empty so the card keeps the
+  `{{tts en_US :Back}}` fallback). Cards review-play that file when present,
+  built-in TTS otherwise.
 
 - **Progress = extract-only** — four separate fields, monotonic, written only
   when an extract opens the Add dialog (never on scroll or dialog close).
@@ -43,7 +48,8 @@ Ported from the reference implementation `../my_english_ankier_flutter`; see
   dedicated sidecar process: a local venv + model weights live in the
   git-ignored `tts-runtime/` (built once by `tools/setup-tts-runtime.sh`,
   ~1.4 GB, fully re-downloadable), the add-on talks to it over stdin/stdout
-  JSON, and wavs are cached outside `collection.media` (capped, 500 MB).
+  JSON, and wavs are cached outside `collection.media` (capped, 500 MB) —
+  only the `Audio` field's review wavs live in `collection.media` (sync).
   Warm-up pre-synthesizes a practice page's lines in the background;
   anything that goes wrong (no runtime, crash, timeout) falls back to
   Anki's built-in engine — `LSA_TTS=anki` forces that path. Measured on

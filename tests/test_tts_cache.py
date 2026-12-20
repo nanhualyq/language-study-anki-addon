@@ -4,7 +4,9 @@ tts_server keeps module-level imports stdlib-only, so these run without the
 sidecar venv: only the pure cache helpers are exercised here.
 """
 
+import json
 import os
+import sys
 import tempfile
 import time
 import unittest
@@ -84,6 +86,108 @@ class EvictionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             missing = Path(tmp) / "nope"
             self.assertEqual(tts_server.enforce_cache_limit(missing, limit=10), 0)
+
+
+class ServerStartupTests(unittest.TestCase):
+    """tts_server.main must survive an environment where tempfile.gettempdir()
+    itself raises (the Anki-spawned sidecar case: handshake used to die)."""
+
+    def test_main_survives_missing_os_temp_dir(self):
+        import io
+
+        tmp = tempfile.mkdtemp()
+        orig_gettempdir = tempfile.gettempdir
+        orig_in, orig_out = sys.stdin, sys.stdout
+        orig_temp, orig_tmp = os.environ.get("TEMP"), os.environ.get("TMP")
+
+        def boom():
+            raise FileNotFoundError("No usable temporary directory found")
+
+        tempfile.gettempdir = boom
+        sys.stdin = io.TextIOWrapper(
+            io.BytesIO(b'{"cmd":"ping","id":1}\n{"cmd":"shutdown","id":2}\n'),
+            encoding="utf-8",
+        )
+
+        class _Out:
+            def __init__(self):
+                self.parts = []
+
+            def write(self, s):
+                self.parts.append(s)
+                return len(s)
+
+            def flush(self):
+                pass
+
+            def reconfigure(self, **kw):
+                pass
+
+        fake_out = _Out()
+        sys.stdout = fake_out
+        try:
+            rc = tts_server.main(["--cache-dir", tmp])
+        finally:
+            sys.stdin, sys.stdout = orig_in, orig_out
+            tempfile.gettempdir = orig_gettempdir
+            for k, v in (("TEMP", orig_temp), ("TMP", orig_tmp)):
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        out = "".join(fake_out.parts)
+        self.assertEqual(rc, 0)
+        self.assertIn('"event": "ready"', out)
+        self.assertIn('"id": 1, "ok": true', out)
+        # fell back to a temp dir inside the cache dir
+        self.assertTrue(out.strip().endswith('"id": 2, "ok": true}'))
+
+    def test_main_decodes_utf8_stdin_even_when_pipe_defaults_to_locale(self):
+        """Windows pipes default to the locale codec (cp936 here): main() must
+        reconfigure stdin to UTF-8, else non-ASCII text ('…') arrives as lone
+        surrogates and cache_key's utf-8 encode raises UnicodeEncodeError."""
+        import io
+
+        tmp = tempfile.mkdtemp()
+        orig_in, orig_out = sys.stdin, sys.stdout
+        orig_load = tts_server._load_model
+
+        def sentinel():
+            raise RuntimeError("SENTINEL-model-load")
+
+        tts_server._load_model = sentinel
+        raw = json.dumps(
+            {"cmd": "synth", "id": 7, "text": "deserter \u2026", "speed": 1.0},
+            ensure_ascii=False,
+        ).encode("utf-8") + b'\n{"cmd":"shutdown","id":8}\n'
+        sys.stdin = io.TextIOWrapper(io.BytesIO(raw), encoding="cp936")
+
+        class _Out:
+            def __init__(self):
+                self.parts = []
+
+            def write(self, s):
+                self.parts.append(s)
+                return len(s)
+
+            def flush(self):
+                pass
+
+            def reconfigure(self, **kw):
+                pass
+
+        fake_out = _Out()
+        sys.stdout = fake_out
+        try:
+            rc = tts_server.main(["--cache-dir", tmp])
+        finally:
+            sys.stdin, sys.stdout = orig_in, orig_out
+            tts_server._load_model = orig_load
+        out = "".join(fake_out.parts)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("UnicodeEncodeError", out)
+        # got past cache_key's UTF-8 encode and reached the model load
+        self.assertIn("SENTINEL", out)
 
 
 if __name__ == "__main__":

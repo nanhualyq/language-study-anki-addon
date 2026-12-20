@@ -558,6 +558,55 @@ def bump_warmup_epoch() -> None:
         _epoch += 1
 
 
+def synth_to_file(text: str, voice: str | None = None, speed: float = 1.0) -> str | None:
+    """Synthesize ``text`` via the sidecar and return the wav path.
+
+    Synchronous: blocks the calling thread until the reply arrives (the
+    extract flow calls this from its background lookup thread, design D1 of
+    change add-tts-audio-field-to-extract). Returns None on any failure
+    (kill-switch, latch, spawn/handshake failure, timeout, synth error) —
+    never raises to the caller (spec: synthesis failure does not block
+    extraction).
+    """
+    if not text or not text.strip():
+        return None
+    if _kill_switch():
+        return None
+    with _state_lock:
+        if _latched:
+            return None
+    try:
+        if not _ensure_running():
+            return None
+        req = {
+            "cmd": "synth",
+            "id": _alloc_id(),
+            "text": text,
+            "speed": float(speed),
+        }
+        v = voice if voice is not None else _voice()
+        if v:
+            req["voice"] = v
+        reply = _send_and_wait(req, _REPLY_TIMEOUT)
+    except Exception:
+        _log("synth_to_file error:\n" + traceback.format_exc())
+        return None
+    if (
+        reply is None
+        or reply.get("__timeout__")
+        or reply.get("__dead__")
+        or reply.get("__latched__")
+    ):
+        _note_hard_failure("synth_to_file/transport")
+        return None
+    if not reply.get("ok"):
+        _log(f"TTS synth_to_file failed: {reply.get('error')!r}")
+        return None
+    _note_success()
+    wav = reply.get("wav")
+    return str(wav) if wav else None
+
+
 def stop() -> None:
     """Interrupt current playback and invalidate any pending reply."""
     global _play_token
@@ -581,6 +630,12 @@ def _shutdown() -> None:
         except Exception:
             try:
                 proc.kill()
+            except Exception:
+                pass
+            try:
+                # Reap the killed child so it releases its handles (the
+                # redirected server.log stays locked until it is gone).
+                proc.wait(timeout=5)
             except Exception:
                 pass
     if errf is not None:

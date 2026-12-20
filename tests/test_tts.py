@@ -289,5 +289,34 @@ class WarmupTests(ClientTestBase):
         self.assertEqual(tts._warm_q.qsize(), 1)
 
 
+class SynthToFileTests(ClientTestBase):
+    """synth_to_file: synchronous sidecar synth returning a wav path."""
+
+    def test_success_returns_wav_path(self):
+        wav = tts.synth_to_file("hello world")
+        self.assertEqual(wav, "C:/fake/hello world.wav")
+        self.assertEqual(self.played, [])  # never plays (extract uses it)
+
+    def test_soft_error_returns_none(self):
+        self.assertIsNone(tts.synth_to_file("FAIL"))
+        self.assertFalse(tts._latched)  # server answered -> healthy
+
+    def test_spawn_failure_returns_none_without_raising(self):
+        tts._runtime_python = lambda runtime: None  # no venv -> spawn impossible
+        self.assertIsNone(tts.synth_to_file("anything"))
+
+    def test_kill_switch_returns_none_without_spawning(self):
+        os.environ["LSA_TTS"] = "anki"
+        self.assertIsNone(tts.synth_to_file("anything"))
+        self.assertIsNone(tts._proc)
+
+    def test_empty_text_returns_none_without_spawning(self):
+        self.assertIsNone(tts.synth_to_file("   "))
+        self.assertIsNone(tts._proc)
+
+    def test_timeout_returns_none(self):
+        self.assertIsNone(tts.synth_to_file("HANG"))  # no reply within timeout
+
+
 if __name__ == "__main__":
     unittest.main()

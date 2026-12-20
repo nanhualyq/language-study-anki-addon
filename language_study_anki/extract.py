@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import json
 import traceback
+from pathlib import Path
 
 from .field_builder import build_back_marked, build_front, resolve_back
 from .progress import set_progress_at_least
@@ -375,13 +376,109 @@ def _on_audio_entries(dialog, sel: dict, result_or_future, via_dialog: bool) -> 
             + " back:selection"
         )
         _log(dialog, f"fields {kinds} phone:{len(phone)}")
-        _finish(dialog, front, back, phone, via_dialog, line_no)
+        _schedule_audio_synth(dialog, front, back, phone, via_dialog, line_no)
     except Exception:
         _log(dialog, "ERR:finalize " + traceback.format_exc())
         print("language_study_anki: extract finalize failed:\n" + traceback.format_exc())
 
 
-def _finish(dialog, front: str, back: str, phone: str, via_dialog: bool, line_no: int) -> None:
+def _audio_media_name(text: str) -> str:
+    """Deterministic media filename for a synthesized line (design D2):
+    sha256(text | voice | speed | model-revision) + '.wav'."""
+    from . import tts
+    from .tts_server import cache_key
+
+    return cache_key(text, tts._voice(), 1.0) + ".wav"
+
+
+def _media_has_audio(col, name: str) -> bool:
+    try:
+        return (Path(col.media.dir()) / name).is_file()
+    except Exception:
+        return False
+
+
+def _schedule_audio_synth(dialog, front, back, phone, via_dialog, line_no) -> None:
+    """Audio modes: bake a persistent wav of Back into collection.media.
+
+    Spec: Extract carries synthesized audio for audio modes. A wav already
+    in collection.media is reused without synthesis (dedup, design D2).
+    The sidecar call runs on a background thread so the UI stays responsive;
+    the commit happens only after it returns — synchronous from the user's
+    point of view (design D1). Any failure leaves Audio empty and never
+    blocks the extraction.
+    """
+    from aqt import mw
+
+    col = mw.col
+    name = _audio_media_name(back)
+    if _media_has_audio(col, name):
+        _log(dialog, "audio:media-hit")
+        _finish(dialog, front, back, phone, via_dialog, line_no,
+                audio=f"[sound:{name}]")
+        return
+
+    def synth():
+        try:
+            from . import tts
+
+            return tts.synth_to_file(back)
+        except Exception:
+            return None
+
+    mw.taskman.run_in_background(
+        synth,
+        lambda result: _on_audio_synth(
+            dialog, front, back, phone, via_dialog, line_no, result
+        ),
+    )
+
+
+def _media_audio_from_wav(col, back: str, wav: str) -> str:
+    """Copy a sidecar-produced wav into collection.media -> '[sound:name]'.
+
+    The media filename is always the content hash from ``_audio_media_name``
+    (design D2), not the sidecar cache file's basename; a media file of that
+    name is reused (dedup). Returns '' on failure — never raises.
+    """
+    try:
+        name = _audio_media_name(back)
+        if not _media_has_audio(col, name):
+            data = Path(str(wav)).read_bytes()
+            added = col.media.write_data(name, data)
+            if added:
+                name = added
+        if _media_has_audio(col, name):
+            return f"[sound:{name}]"
+    except Exception:
+        print("language_study_anki: audio media copy failed:\n" + traceback.format_exc())
+    return ""
+
+
+def _on_audio_synth(dialog, front, back, phone, via_dialog, line_no, result_or_future) -> None:
+    """Main thread: copy the sidecar wav into collection.media, then commit."""
+    try:
+        audio = ""
+        try:
+            wav = result_or_future
+            if hasattr(wav, "result"):
+                wav = wav.result()
+            if wav:
+                from aqt import mw
+
+                audio = _media_audio_from_wav(mw.col, back, str(wav))
+        except Exception:
+            _log(dialog, "ERR:audio-media " + traceback.format_exc())
+            audio = ""
+        _log(dialog, f"audio:{'ok' if audio else 'none'}")
+        _finish(dialog, front, back, phone, via_dialog, line_no, audio=audio)
+    except Exception:
+        _log(dialog, "ERR:finalize " + traceback.format_exc())
+        print("language_study_anki: extract finalize failed:\n" + traceback.format_exc())
+
+
+def _finish(dialog, front: str, back: str, phone: str, via_dialog: bool, line_no: int,
+            audio: str = "") -> None:
     """Provision → build the note → commit (direct or dialog) → progress."""
     from aqt import mw
 
@@ -423,6 +520,8 @@ def _finish(dialog, front: str, back: str, phone: str, via_dialog: bool, line_no
     ]
     if mode in _AUDIO_MODES:
         field_values.append(("Phone", phone))
+        if audio:
+            field_values.append(("Audio", audio))
     # Set only fields that exist (adopted foreign types may still lack one —
     # provisioning repairs them, this is the belt-and-braces layer).
     for fname, value in field_values:

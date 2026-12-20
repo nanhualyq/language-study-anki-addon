@@ -47,6 +47,7 @@ def required_extract_fields(name: str) -> list[str]:
     fields = list(EXTRACT_FIELD_NAMES)
     if name in AUDIO_EXTRACT_NOTE_TYPES:
         fields.insert(2, "Phone")
+        fields.append("Audio")
     return fields
 # Extraction target per practice mode (spec: practice-extract).
 MODE_NOTETYPE = {
@@ -89,18 +90,23 @@ _CARD_HEADER = (
 # Front/TTS text above (the earlier <br> variant rendered it glued to
 # that text).
 _COVER_BLOCK = "{{#Cover}}<p>{{Cover}}</p>{{/Cover}}\n"
+# Persistent audio first: Audio holds [sound:<hash>.wav] (an Anki AV tag
+# played through the same pipeline as {{tts}}), falling back to the built-in
+# TTS tag for notes without an Audio field (change:
+# add-tts-audio-field-to-extract, design D3).
+_AUDIO_TTS_BLOCK = "{{#Audio}}{{Audio}}{{/Audio}}{{^Audio}}{{tts en_US :Back}}{{/Audio}}"
 EXTRACT_TEMPLATES = {
     "LSA-ReadWrite": {
         "qfmt": _CARD_HEADER + "{{Front}}\n\n" + _COVER_BLOCK,
         "afmt": "{{FrontSide}}\n\n<hr id=answer>\n\n{{Back}}\n",
     },
     "LSA-Listen": {
-        "qfmt": _CARD_HEADER + "{{Front}}\n<br>\n{{tts en_US :Back}}\n\n" + _COVER_BLOCK,
+        "qfmt": _CARD_HEADER + "{{Front}}\n<br>\n" + _AUDIO_TTS_BLOCK + "\n\n" + _COVER_BLOCK,
         "afmt": "{{FrontSide}}\n\n<hr id=answer>\n\n{{Back}}\n\n<p>{{Phone}}</p>",
     },
     "LSA-Speak": {
         "qfmt": _CARD_HEADER + "{{Front}}\n\n" + _COVER_BLOCK,
-        "afmt": "{{FrontSide}}\n\n<hr id=answer>\n\n{{tts en_US :Back}}\n\n<p>{{Phone}}</p>",
+        "afmt": "{{FrontSide}}\n\n<hr id=answer>\n\n" + _AUDIO_TTS_BLOCK + "\n\n<p>{{Phone}}</p>",
     },
 }
 _EXTRACT_BROWSER_QFMT = "{{Front}}"
