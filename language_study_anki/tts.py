@@ -207,6 +207,28 @@ def _server_script() -> Path:
     return Path(__file__).resolve().parent / "tts_server.py"
 
 
+def _server_cmd(runtime: Path) -> list[str]:
+    """Sidecar command line carrying the config-resolved runtime paths.
+
+    The server must never guess paths from its own file location: the
+    runtime may live anywhere ``config.json → ttsRuntimePath`` points
+    (design D6 — the old sibling assumption broke the first production
+    deploy once the auto-link was removed).
+    """
+    py = _runtime_python(runtime)
+    if py is None:
+        return []
+    return [
+        str(py),
+        "-u",
+        str(_server_script()),
+        "--cache-dir",
+        str(runtime / "cache"),
+        "--model-dir",
+        str(runtime / "models" / "kitten-tts-2-mini"),
+    ]
+
+
 def _reader_loop(proc: "subprocess.Popen", ready_event: threading.Event, ready_slot: dict) -> None:
     """Drain sidecar stdout; route replies to waiting workers (design D5)."""
     try:
@@ -279,14 +301,14 @@ def _spawn_locked() -> tuple[bool, threading.Event, dict]:
     if _closing:
         return False, ready_event, ready_slot
     runtime = runtime_dir()
-    py = _runtime_python(runtime)
-    if py is None:
+    cmd = _server_cmd(runtime)
+    if not cmd:
         return False, ready_event, ready_slot
     try:
         runtime.mkdir(parents=True, exist_ok=True)
         _stderr_file = open(runtime / "server.log", "a", encoding="utf-8", errors="replace")
         proc = subprocess.Popen(
-            [str(py), "-u", str(_server_script()), "--cache-dir", str(_cache_dir())],
+            cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=_stderr_file,

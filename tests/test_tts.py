@@ -145,6 +145,38 @@ class ClientTestBase(unittest.TestCase):
         return wav
 
 
+class ServerCmdTests(unittest.TestCase):
+    def test_cmd_carries_config_resolved_dirs(self):
+        # The sidecar must receive the runtime's cache/model dirs as args —
+        # it cannot derive them from its own location (production config
+        # may point anywhere; see design D6).
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = Path(tmp) / "rt"
+            old_py = tts._runtime_python
+            tts._runtime_python = lambda r: r / "venv" / "Scripts" / "python.exe"
+            try:
+                cmd = tts._server_cmd(runtime)
+            finally:
+                tts._runtime_python = old_py
+        self.assertTrue(cmd and cmd[0].endswith("python.exe"))
+        self.assertEqual(cmd[cmd.index("--cache-dir") + 1], str(runtime / "cache"))
+        self.assertEqual(
+            cmd[cmd.index("--model-dir") + 1],
+            str(runtime / "models" / "kitten-tts-2-mini"),
+        )
+        self.assertIn("tts_server.py", cmd[2])
+
+    def test_no_venv_means_no_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old_py = tts._runtime_python
+            tts._runtime_python = lambda r: None
+            try:
+                cmd = tts._server_cmd(Path(tmp))
+            finally:
+                tts._runtime_python = old_py
+        self.assertEqual(cmd, [])
+
+
 class CacheFastPathTests(ClientTestBase):
     def test_cache_hit_plays_without_sidecar(self):
         wav = self.make_cached("already warm")

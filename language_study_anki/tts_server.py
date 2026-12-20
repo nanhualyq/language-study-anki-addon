@@ -22,7 +22,9 @@ import hashlib
 import json
 import os
 import sys
+import tempfile
 import time
+import traceback
 from pathlib import Path
 
 # Bump when the model/weights change so stale wavs are not reused.
@@ -33,6 +35,12 @@ MODEL_REVISION = "kitten-tts-2-mini-int8"
 CACHE_LIMIT_BYTES = 500 * 1024 * 1024
 
 _model = None  # lazy KittenTTS2Tiny singleton
+_model_dir: str | None = None  # set by main() from --model-dir / env / default
+
+
+def log(msg: str) -> None:
+    """Diagnostics to stderr (server.log); stdout stays JSON-protocol only."""
+    print(f"tts_server[{os.getpid()}]: {msg}", file=sys.stderr, flush=True)
 
 
 def cache_key(text: str, voice: str | None, speed: float, revision: str = MODEL_REVISION) -> str:
@@ -75,9 +83,12 @@ def _load_model():
     if _model is None:
         from kittenml import KittenTTS2Tiny  # lazy: needs the sidecar venv
 
-        model_dir = os.environ.get(
-            "LSA_TTS_MODEL_DIR",
-            str(Path(__file__).resolve().parent / ".." / "tts-runtime" / "models" / "kitten-tts-2-mini"),
+        # The client passes the config-resolved runtime's model dir
+        # (--model-dir); env and the sibling default are fallbacks only.
+        model_dir = (
+            _model_dir
+            or os.environ.get("LSA_TTS_MODEL_DIR")
+            or str(Path(__file__).resolve().parent / ".." / "tts-runtime" / "models" / "kitten-tts-2-mini")
         )
         _model = KittenTTS2Tiny(model_dir)
     return _model
@@ -94,28 +105,34 @@ def synth(req: dict, cache_dir: Path) -> dict:
     except (TypeError, ValueError):
         speed = 1.0
 
+    log(f"synth id={rid} text_len={len(text)} voice={voice} speed={speed}")
     dest = Path(cache_dir) / (cache_key(text, voice, speed) + ".wav")
     hit = dest.is_file() and dest.stat().st_size > 0
     if not hit:
+        log(f"cache miss -> {dest}")
         t0 = time.monotonic()
         m = _load_model()
         kwargs = {"speed": speed}
         if voice:
             kwargs["voice"] = voice
+        log("generating")
         audio = m.generate(text, **kwargs)
         import soundfile as sf  # lazy, same reason as kittenml
 
         Path(cache_dir).mkdir(parents=True, exist_ok=True)
         tmp = dest.with_suffix(".wav.part")
+        log("writing wav")
         sf.write(str(tmp), audio, m.sample_rate, format="WAV")
         os.replace(tmp, dest)
         enforce_cache_limit(cache_dir)
+        log(f"done in {time.monotonic() - t0:.3f}s")
         return {
             "id": rid,
             "ok": True,
             "wav": str(dest),
             "synth_s": round(time.monotonic() - t0, 3),
         }
+    log(f"cache hit -> {dest}")
     return {"id": rid, "ok": True, "wav": str(dest), "cached": True}
 
 
@@ -125,17 +142,28 @@ def emit(obj: dict) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    global _model_dir
     parser = argparse.ArgumentParser(description="KittenTTS sidecar (language-study-anki)")
     parser.add_argument("--cache-dir", default=None, help="wav cache directory")
+    parser.add_argument("--model-dir", default=None, help="KittenTTS model directory")
     args = parser.parse_args(argv)
 
     cache_dir = Path(args.cache_dir) if args.cache_dir else default_cache_dir()
+    _model_dir = args.model_dir
 
+    # torch._dynamo (pulled in by transformers/BART) calls
+    # tempfile.gettempdir() at import time.  Anki-launched sidecar
+    # processes sometimes have no usable default temp dir, so pin one
+    # inside the runtime before anything else imports torch.
+    tmp_dir = cache_dir / "tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    os.environ["TEMP"] = str(tmp_dir)
+    os.environ["TMP"] = str(tmp_dir)
     # Windows pipes default to the locale codec; both ends speak UTF-8.
-    sys.stdin.reconfigure(encoding="utf-8")
     sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     sys.stderr.reconfigure(encoding="utf-8")
 
+    log(f"start cache_dir={cache_dir} model_dir={_model_dir}")
     emit({"event": "ready", "pid": os.getpid(), "cache_dir": str(cache_dir)})
 
     for raw in sys.stdin:
@@ -161,8 +189,9 @@ def main(argv: list[str] | None = None) -> int:
         except SystemExit:
             raise
         except Exception as e:  # one bad line must not kill the sidecar
-            print(f"tts_server error: {e!r}", file=sys.stderr, flush=True)
+            log(f"error handling request: {traceback.format_exc()}")
             emit({"id": rid, "ok": False, "error": f"{type(e).__name__}: {e}"})
+    log("shutdown")
     return 0
 
 
