@@ -39,8 +39,17 @@ Ported from the reference implementation `../my_english_ankier_flutter`; see
 
 - **Progress = extract-only** — four separate fields, monotonic, written only
   when an extract opens the Add dialog (never on scroll or dialog close).
-- **TTS** — reuses Anki's built-in engine (`aqt.tts` / SAPI on Windows) with
-  content-hash caching and interrupt-on-new-playback.
+- **TTS** — per-line playback is synthesized by **KittenTTS 2 mini** in a
+  dedicated sidecar process: a local venv + model weights live in the
+  git-ignored `tts-runtime/` (built once by `tools/setup-tts-runtime.sh`,
+  ~1.4 GB, fully re-downloadable), the add-on talks to it over stdin/stdout
+  JSON, and wavs are cached outside `collection.media` (capped, 500 MB).
+  Warm-up pre-synthesizes a practice page's lines in the background;
+  anything that goes wrong (no runtime, crash, timeout) falls back to
+  Anki's built-in engine — `LSA_TTS=anki` forces that path. Measured on
+  this machine: first synthesis ≈ 13 s (absorbed by warm-up), then
+  1.3–1.6 s per line, sidecar peak RSS ≈ 710 MB. Review-card `{{tts}}`
+  templates keep using Anki's built-in engine.
 
 ## Requirements
 
@@ -61,6 +70,20 @@ backs up any previous install, and carries over its `meta.json`:
 ```
 tools/deploy-prod.sh          # add --dry-run to preview, --force if Anki is running
 ```
+
+Build the TTS sidecar runtime once (needs a system Python ≥ 3.10; network
+is used only here — pip follows your system proxy if one is set):
+
+```
+tools/setup-tts-runtime.sh    # idempotent; re-run to repair/upgrade
+```
+
+It fills `tts-runtime/` (venv ≈ 1.3 GB + 91 MB weights) in the project —
+git-ignored, never copied by deploy/scratch (they link to it). The add-on
+resolves it through `config.json` → `ttsRuntimePath` (default
+`../tts-runtime`; editable via Add-ons → Configure, together with the
+`ttsVoice` key). Without a runtime, per-line TTS degrades to Anki's
+built-in engine — nothing else is affected.
 
 No configuration needed — the addon asks once before creating its note
 types, and adopts any note types or decks you already have by name.

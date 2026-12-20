@@ -728,63 +728,149 @@ def check_selection_capture(mw, report, done) -> None:
 
 
 def check_tts(mw, report, done) -> None:
-    """Tasks 4.5 + 1.3: non-blocking speak, cache reuse, interrupt."""
+    """Tasks 4.5 + 1.3: non-blocking speak, cache reuse, supersede, stop.
+
+    v2 (sidecar engine): synthesis no longer spawns SAPI subprocesses, so
+    the observable signals are the wav cache (a new file appears for the
+    first speak; an identical repeat is served from cache without
+    enqueueing) and a ``_play_wav`` spy (which wav actually reached
+    playback — a superseded line must never get there)."""
     result = report["detail"] = {}
     try:
-        import subprocess as _sp
+        from . import tts_server  # stdlib-only module, safe to import here
 
-        synthesis: list = []
-        orig_popen = _sp.Popen
-        orig_run = _sp.run
+        cache_dir = tts._cache_dir()
+        unique = "Selftest sidecar line %d" % time.time_ns()
+        superseded = unique + " - superseded"
+        played: list = []
+        orig_play = tts._play_wav
 
-        def is_synth(cmd) -> bool:
-            low = str(cmd).lower()
-            return "spvoice" in low or "system.speech" in low
+        def spy_play(path):
+            played.append(path)
+            orig_play(path)
 
-        def spy_popen(cmd, *a, **k):
-            if is_synth(cmd):
-                synthesis.append(str(cmd)[:200])
-            return orig_popen(cmd, *a, **k)
+        tts._play_wav = spy_play
+        key1 = tts_server.cache_key(unique, tts._voice(), 1.0)
+        key2 = tts_server.cache_key(superseded, tts._voice(), 1.0)
+        result["cache_dir"] = str(cache_dir)
 
-        def spy_run(cmd, *a, **k):
-            if is_synth(cmd):
-                synthesis.append(str(cmd)[:200])
-            return orig_run(cmd, *a, **k)
+        def has_wav(key):
+            try:
+                return (cache_dir / (key + ".wav")).is_file()
+            except OSError:
+                return False
 
-        _sp.Popen = spy_popen
-        _sp.run = spy_run
+        def restore():
+            tts._play_wav = orig_play
 
-        text = "The quick brown fox jumps over the lazy dog."
+        def poll(cond, on_ok, attempts, on_fail):
+            def tick(n):
+                if cond():
+                    on_ok()
+                elif n <= 0:
+                    on_fail()
+                else:
+                    after_delay(500, lambda: tick(n - 1))
+            tick(attempts)
+
+        # -- 1. first speak: sidecar synthesizes and writes one cache wav
         t0 = time.monotonic()
-        tts.speak(text)
+        tts.speak(unique)
         t1 = time.monotonic()
+        result["speak_ms"] = round((t1 - t0) * 1000)
 
-        def second():
-            tts.speak(text)  # identical text → cached synthesis expected
-            after_delay(2500, third)
+        def on_first_wav():
+            result["first_wav_created"] = True
+            after_delay(700, reuse_step)  # let the first reply reach play
 
-        def third():
-            tts.speak("Another line entirely for interruption testing.")
-            after_delay(1500, finalize)
+        def on_first_timeout():
+            result["first_wav_created"] = False
+            result["error"] = (
+                "no sidecar wav within 30s (sidecar down / fallback taken?) "
+                f"cache_dir={cache_dir}"
+            )
+            finish(False)
 
-        def finalize():
+        # -- 2. identical repeat: cache fast path, nothing enqueued
+        def reuse_step():
+            result["first_played"] = any(key1 in p for p in played)
+            q_before = tts._play_q.qsize()
+            tts.speak(unique)
+
+            def reuse_check():
+                result["repeat_enqueued"] = tts._play_q.qsize() - q_before
+                result["repeat_play_count"] = sum(1 for p in played if key1 in p)
+                supersede_step()
+
+            after_delay(800, reuse_check)
+
+        # -- 3. a newer speak supersedes an in-flight synthesis (D4)
+        def supersede_step():
+            tts.speak(superseded)          # uncached; worker starts synthesizing
+            after_delay(300, lambda: tts.speak(unique))  # bumps the play token
+            after_delay(6000, finish_supersede)
+
+        def finish_supersede():
+            result["superseded_wav_created"] = has_wav(key2)
+            result["superseded_played"] = any(key2 in p for p in played)
+            result["unique_play_count"] = sum(1 for p in played if key1 in p)
+            result["_core_ok"] = (
+                result.get("speak_ms", 9999) < 1000
+                and result.get("first_wav_created")
+                and result.get("first_played")
+                and result.get("repeat_enqueued") == 0
+                and result.get("repeat_play_count", 0) >= 2
+                and not result.get("superseded_played")
+                and result.get("unique_play_count", 0) >= 2
+            )
+            warmup_step()
+
+        # -- 4. warm-up: fills the cache in the background and NEVER plays
+        #       (spec: Warm-up pre-synthesis / never hijacks playback)
+        def warmup_step():
+            wtexts = [unique + " warmup alpha", unique + " warmup beta"]
+            wkeys = [tts_server.cache_key(w, tts._voice(), 1.0) for w in wtexts]
+            tts.warmup(wtexts)
+
+            def warm_done():
+                result["warmup_filled_cache"] = True
+                after_delay(600, warm_check)  # give any stray play time to show
+
+            def warm_check():
+                result["warmup_auto_played"] = any(
+                    k in p for k in wkeys for p in played
+                )
+                ok = (
+                    result.get("_core_ok")
+                    and result.get("warmup_filled_cache")
+                    and not result.get("warmup_auto_played")
+                )
+                finish(ok)
+
+            def warm_fail():
+                result["warmup_filled_cache"] = False
+                result["warmup_error"] = "warm-up wavs not created within 30s"
+                finish(False)
+
+            poll(lambda: all(has_wav(k) for k in wkeys), warm_done, 60, warm_fail)
+
+        def finish(ok):
             try:
                 tts.stop()
+                result["stop_ok"] = True
             except Exception:
-                pass
-            _sp.Popen = orig_popen
-            _sp.run = orig_run
-            result["speak_ms"] = round((t1 - t0) * 1000)
-            result["synthesis_spawns"] = synthesis
-            result["synthesis_count"] = len(synthesis)
-            # speak() must return fast (non-blocking); two identical calls +
-            # one different → at most 2 synthesis spawns (cache for the dup).
-            report["ok"] = result["speak_ms"] < 1000 and len(synthesis) <= 2
+                result["stop_ok"] = False
+                result["stop_error"] = traceback.format_exc()
+            restore()
+            report["ok"] = bool(ok)
             done()
 
-        after_delay(2500, second)
-        result["speak_ms_first"] = round((t1 - t0) * 1000)
+        poll(lambda: has_wav(key1), on_first_wav, 60, on_first_timeout)
     except Exception:
+        try:
+            tts._play_wav = orig_play  # type: ignore[name-defined]
+        except Exception:
+            pass
         report["ok"] = False
         result["error"] = traceback.format_exc()
         done()

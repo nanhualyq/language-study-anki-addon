@@ -5,6 +5,13 @@ __pycache__/
 # Anki runtime artifacts written into the addon folder during dev testing
 language_study_anki/meta.json
 
+# TTS sidecar runtime — heavy, fully re-downloadable via
+# tools/setup-tts-runtime.sh; never committed
+tts-runtime/
+
+# pip scratch dirs — leak only if a pip run is killed mid-flight
+pip-*/
+
 # OpenSpec
 openspec/changes/*/.openspec.yaml.bak
 

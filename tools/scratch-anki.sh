@@ -27,9 +27,19 @@ for arg in "$@"; do
 done
 
 if [ "$FRESH" = 1 ]; then
+  # Drop the tts-runtime junction first: rm -rf must not descend into it.
+  if [ -e "$BASE/addons21/tts-runtime" ]; then
+    powershell -NoProfile -Command "(Get-Item -LiteralPath '$(cygpath -w "$BASE/addons21/tts-runtime")').Delete()" 2>/dev/null || true
+  fi
   rm -rf "$BASE"
 fi
 mkdir -p "$BASE/addons21"
+
+# Link the TTS sidecar runtime (~1.3 GB, built by tools/setup-tts-runtime.sh)
+# from the project — it sits BESIDE the add-on copy, so nothing copies it.
+if [ -d "$REPO/tts-runtime" ] && [ ! -e "$BASE/addons21/tts-runtime" ]; then
+  powershell -NoProfile -Command "New-Item -ItemType Junction -Path '$(cygpath -w "$BASE/addons21/tts-runtime")' -Target '$(cygpath -w "$REPO/tts-runtime")' | Out-Null"
+fi
 
 # A base that has prefs21.db (firstRun=False, profile 'dev' registered) but
 # no profile directory makes Anki re-create the profile silently on launch —

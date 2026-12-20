@@ -258,6 +258,7 @@ class HubWindow(QMainWindow):
         percentages reflect extracts made during practice (spec:
         practice-hub → Return to list)."""
         self._page = "list"
+        tts.bump_warmup_epoch()  # leaving practice: drop queued warm-up (D10)
         if self._practice is not None:
             # Selection is practice-page state; clear it on return. The
             # PracticePage itself is kept only so an extract still finishing
@@ -276,6 +277,7 @@ class HubWindow(QMainWindow):
         regenerated unsuspended by template edits, at the moment the
         system next touches the article."""
         assert mode in MODES, mode
+        tts.bump_warmup_epoch()  # a new page invalidates the old one's warm-up
         note = self.mw.col.get_note(note_id)
         if note.note_type()["name"] != ARTICLE_NOTE_TYPE:
             raise ValueError("not an article note")
@@ -293,6 +295,11 @@ class HubWindow(QMainWindow):
             json.dumps(self._practice.payload(), ensure_ascii=False),
         )
         self._set_html(html)
+        if mode in ("listening", "speaking"):
+            # Spec: warm-up pre-synthesis — fills the wav cache in the
+            # background so the first play is typically instant; replies
+            # never play on their own (tts.warmup).
+            tts.warmup(self._practice.lines)
 
     # -- practice-page state (compat: extract.py and the self-test read
     #    these off the window, as they did off the old PracticeDialog) --
@@ -335,6 +342,7 @@ class HubWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
         # Decision D8 / spec: closing the Hub never writes progress.
+        tts.bump_warmup_epoch()  # window gone: no warm-up may still fire
         global _hub
         if _hub is self:
             _hub = None

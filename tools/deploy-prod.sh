@@ -168,6 +168,21 @@ if [ -n "$SAVED_META" ]; then
   mv "$SAVED_META" "$DEST/meta.json"
 fi
 
+# The TTS sidecar runtime lives BESIDE the add-on — never copied (it is
+# ~1.3 GB of re-downloadable deps; see tools/setup-tts-runtime.sh). Link
+# the production install to the project's runtime. Existing links are left
+# alone (delete addons21/tts-runtime manually if the repo moved).
+LINK="$BASE/addons21/tts-runtime"
+if [ -d "$REPO/tts-runtime" ] && [ ! -e "$LINK" ]; then
+  case "$PLATFORM" in
+    windows)
+      powershell -NoProfile -Command "New-Item -ItemType Junction -Path '$(cygpath -w "$LINK")' -Target '$(cygpath -w "$REPO/tts-runtime")' | Out-Null" ;;
+    *)
+      ln -s "$REPO/tts-runtime" "$LINK" ;;
+  esac
+  echo "linked : $LINK -> $REPO/tts-runtime"
+fi
+
 echo "deployed $FILE_COUNT files (+ meta.json) -> $DEST"
 if [ "$RUNNING" = 1 ]; then
   echo "restart Anki to load the new version"

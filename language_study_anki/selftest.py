@@ -204,7 +204,17 @@ class _Runner:
     def _build_steps(self) -> None:
         from . import selftest_checks, selftest_dialog_checks
 
-        for name, fn in selftest_checks.CHECKS + selftest_dialog_checks.CHECKS_EXTRA:
+        checks = selftest_checks.CHECKS + selftest_dialog_checks.CHECKS_EXTRA
+        # LSA_SELFTEST_ONLY="tts" (comma-separated names) runs a subset —
+        # targeted verification without the full regression run.
+        only = {
+            s.strip()
+            for s in os.environ.get("LSA_SELFTEST_ONLY", "").split(",")
+            if s.strip()
+        }
+        if only:
+            checks = [c for c in checks if c[0] in only]
+        for name, fn in checks:
             self.steps.append((name, fn))
 
 
