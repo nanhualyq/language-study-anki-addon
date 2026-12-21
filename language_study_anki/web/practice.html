@@ -157,7 +157,7 @@ body.mode-writing .line.open .secondary.source { display: block; }
     <kbd>3</kbd><kbd>w</kbd> count · <kbd>0</kbd>/<kbd>$</kbd> line start/end<br>
     <kbd>v</kbd> select from cursor · <kbd>V</kbd> whole line<br>
     <kbd>v</kbd> again cancels · <kbd>a</kbd> adds · <kbd>A</kbd> dialog<br>
-    partial <kbd>a</kbd> stages · <kbd>a</kbd> again cancels
+    partial <kbd>a</kbd> stages · <kbd>v</kbd>/mouse picks counterpart
   </div><div>
     <kbd>Space</kbd> show/hide · <kbd>r</kbd> replay audio<br>
     <kbd>q</kbd> back to list · <kbd>?</kbd> close this help
@@ -278,8 +278,11 @@ window.lsaStageStart = function(line){
   const hint = document.querySelector('#toolbar .hint');
   if (hint && stageHintHTML === null) {
     stageHintHTML = hint.innerHTML;
-    hint.innerHTML = 'pick the counterpart span · <kbd>a</kbd> adds · <kbd>A</kbd> dialog';
+    hint.innerHTML = 'counterpart span · <kbd>v</kbd> or mouse · <kbd>a</kbd> adds · <kbd>A</kbd> dialog';
   }
+  /* Move the keyboard cursor into the counterpart text (see
+     window.lsaStageCursor). */
+  if (window.lsaStageCursor) window.lsaStageCursor(line);
 };
 window.lsaStageEnd = function(){
   window.lsaStage = 0;
@@ -647,6 +650,19 @@ if (D.lines.length > 0) {
     if (s) s.removeAllRanges();   /* selectionchange -> lsa:sel: null */
     render();
   }
+  /* Stage entry (spec: practice-dialog → Staged keyboard selection targets
+     the counterpart): the character cursor enters the counterpart text at
+     its START. `col` is tracked in the text the cursor currently operates
+     on — when the stage began it still held the prompt selection's offset
+     (source coordinates, typically far past the end of a shorter
+     translation), so `v` clamped to the counterpart's last character and
+     w/e/l were dead. Reset it; the caret (if live) visually appears in
+     the counterpart. */
+  window.lsaStageCursor = function(line){
+    cur = Math.max(1, Math.min(D.lines.length, line));
+    col = 0;
+    render();
+  };
   /* Listening hides the primary text until the row opens (design D8).
      While staged, `v`/`V` first reveal the STAGE line's counterpart if it
      is hidden (spec: practice-dialog → Staged keyboard selection targets
